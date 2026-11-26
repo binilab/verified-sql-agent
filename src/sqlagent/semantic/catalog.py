@@ -20,6 +20,7 @@ class TableInfo:
     description: str
     grain: tuple[str, ...]
     columns: dict[str, str]
+    kind: str = "fact"  # fact(거래 기록) | dimension(속성 정보)
 
 
 @dataclass(frozen=True)
@@ -45,6 +46,7 @@ class Catalog:
                 description=spec["description"],
                 grain=tuple(spec["grain"]),
                 columns=dict(spec["columns"]),
+                kind=spec.get("kind", "fact"),
             )
             for name, spec in raw["tables"].items()
         }
@@ -54,6 +56,10 @@ class Catalog:
             metrics=[Metric(**m) for m in raw["metrics"]],
             rules=list(raw["rules"]),
         )
+
+    def is_dimension(self, table: str) -> bool:
+        info = self.tables.get(table.lower())
+        return info is not None and info.kind == "dimension"
 
     def grain_of(self, table: str) -> tuple[str, ...] | None:
         info = self.tables.get(table.lower())

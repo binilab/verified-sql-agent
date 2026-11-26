@@ -4,9 +4,13 @@
 #
 # grain: 테이블에서 한 행을 유일하게 식별하는 컬럼 목록.
 #        "이 컬럼으로 조인하면 행이 늘어나는가?"를 판단하는 기준이 된다.
+# kind:  fact      — 거래 기록(금액·점수 같은 측정값). 행이 복제된 채 SUM하면 확실한 오답이다.
+#        dimension — 상품·판매자 같은 속성 정보. 판매 행마다 속성을 더하는 것(예: 판매된 총 무게)은
+#                    의도일 수 있어 경고만 한다.
 
 tables:
   orders:
+    kind: fact
     description: 주문 1건당 1행. 주문 상태와 구매·승인·배송 시각을 담는다.
     grain: [order_id]
     columns:
@@ -20,6 +24,7 @@ tables:
       order_estimated_delivery_date: 구매 시점에 안내한 예상 배송일
 
   order_items:
+    kind: fact
     description: 주문에 담긴 상품 1개당 1행. 같은 상품을 2개 사면 2행이 된다. orders와 1:N.
     grain: [order_id, order_item_id]
     columns:
@@ -32,6 +37,7 @@ tables:
       freight_value: 이 상품에 배분된 배송비 (BRL)
 
   order_payments:
+    kind: fact
     description: 결제 수단 1건당 1행. 주문 1건을 바우처+카드처럼 나눠 결제하면 여러 행이 된다. orders와 1:N.
     grain: [order_id, payment_sequential]
     columns:
@@ -42,6 +48,7 @@ tables:
       payment_value: 결제 금액 (BRL, 상품가+배송비 기준)
 
   order_reviews:
+    kind: fact
     description: 리뷰 1건당 1행. 주문 1건에 리뷰가 여러 개인 경우가 있다(547건). orders와 1:N.
     grain: [review_id, order_id]
     columns:
@@ -54,6 +61,7 @@ tables:
       review_answer_timestamp: 고객 리뷰 작성 시각
 
   customers:
+    kind: dimension
     description: 주문 단위 고객 정보. 주문 1건마다 customer_id가 새로 발급되므로 행 수 = 주문 수다.
     grain: [customer_id]
     columns:
@@ -64,6 +72,7 @@ tables:
       customer_state: 주 약어 (예 SP, RJ, MG)
 
   products:
+    kind: dimension
     description: 상품 1개당 1행.
     grain: [product_id]
     columns:
@@ -78,6 +87,7 @@ tables:
       product_width_cm: 너비 (cm)
 
   sellers:
+    kind: dimension
     description: 판매자 1명당 1행.
     grain: [seller_id]
     columns:
@@ -87,6 +97,7 @@ tables:
       seller_state: 주 약어
 
   category_translation:
+    kind: dimension
     description: 포르투갈어 카테고리명 → 영어 카테고리명 매핑. 2개 카테고리는 매핑이 없다.
     grain: [product_category_name]
     columns:

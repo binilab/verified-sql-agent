@@ -62,6 +62,13 @@ def test_fanout_rule_protects_against_a_real_wrong_answer(guard, mini_db_path):
             "FANOUT_AGGREGATION",
             True,
         ),
+        # 조건부 합계여도 '더해지는 값'(oi.price)이 결제 조인으로 복제되면 오답이다.
+        (
+            "SELECT SUM(CASE WHEN p.payment_type = 'credit_card' THEN oi.price END) "
+            "FROM order_items oi JOIN order_payments p ON p.order_id = oi.order_id",
+            "FANOUT_AGGREGATION",
+            True,
+        ),
         # grain 컬럼을 버린 CTE는 여전히 행이 중복될 수 있다.
         (
             "WITH pay AS (SELECT order_id, payment_value FROM order_payments) "
@@ -80,6 +87,13 @@ def test_fanout_rule_protects_against_a_real_wrong_answer(guard, mini_db_path):
         (
             "SELECT AVG(r.review_score) FROM order_reviews r "
             "JOIN order_items oi ON oi.order_id = r.order_id",
+            "FANOUT_AGGREGATION",
+            False,
+        ),
+        # 상품 속성(무게)을 판매 행마다 더하는 것은 '판매된 총 무게'일 수 있어 경고만 한다.
+        (
+            "SELECT SUM(p.product_weight_g) FROM order_items oi "
+            "JOIN products p ON p.product_id = oi.product_id",
             "FANOUT_AGGREGATION",
             False,
         ),
@@ -126,6 +140,13 @@ def test_aggregation_mistakes_are_detected(guard, sql, code, blocks):
         "SELECT COUNT(DISTINCT o.order_id) FROM orders o "
         "JOIN order_items oi ON o.order_id = oi.order_id",
         "SELECT COUNT(DISTINCT c.customer_unique_id) FROM customers c",
+        # 주문 상태는 조건으로만 쓰였고, 더해지는 값은 상품 가격이라 중복이 없다.
+        "SELECT SUM(CASE WHEN o.order_status = 'delivered' THEN oi.price END) AS delivered_revenue "
+        "FROM order_items oi JOIN orders o ON o.order_id = oi.order_id",
+        # 판매 상품 행 단위 계산식 (판매 상품 1행 = 조인 결과 1행)
+        "SELECT SUM(oi.price * oi.order_item_id * p.product_photos_qty) AS weighted "
+        "FROM order_items oi JOIN products p ON p.product_id = oi.product_id "
+        f"JOIN orders o ON o.order_id = oi.order_id WHERE {DELIVERED}",
         "SELECT COUNT(CASE WHEN order_status = 'canceled' THEN 1 END) * 1.0 / COUNT(*) FROM orders",
         "SELECT AVG(CASE WHEN order_delivered_customer_date > order_estimated_delivery_date "
         "THEN 1.0 ELSE 0.0 END) FROM orders WHERE order_delivered_customer_date IS NOT NULL",

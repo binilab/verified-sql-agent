@@ -95,11 +95,13 @@ class _FanoutChecker:
             arg = agg.this
             if isinstance(arg, exp.Star | exp.Distinct) or arg is None:
                 continue  # COUNT(*)는 의도가 '행 수'일 수 있고, DISTINCT는 중복에 안전하다
-            aliases = {c.table for c in arg.find_all(exp.Column) if c.table in self.sources}
-            for alias in sorted(aliases):
-                blocker = self._find_multiplier(alias)
-                if blocker:
-                    found.append(self._issue(agg, alias, blocker))
+            # 조건(CASE WHEN ..., 비교식)에만 쓰인 컬럼은 '더해지는 값'이 아니므로 제외한다.
+            aliases = sorted({c.table for c in _measured_columns(arg) if c.table in self.sources})
+            blockers = {alias: self._find_multiplier(alias) for alias in aliases}
+            # 계산식(price * weight 등)에 쓰인 테이블 중 하나라도 복제되지 않으면,
+            # 조인된 각 행이 그 테이블의 한 행에 정확히 대응하므로 중복이 아니다.
+            if aliases and all(blockers.values()):
+                found.append(self._issue(agg, aliases[0], blockers[aliases[0]]))
         return found
 
     def _build_graph(self) -> _JoinGraph:
@@ -171,8 +173,12 @@ class _FanoutChecker:
         )
         if func == "COUNT":
             message += " (건수를 세려는 것이면 COUNT(DISTINCT ...)를 쓰세요.)"
-        # SUM은 확실한 오답, AVG·COUNT는 의도에 따라 맞을 수도 있어 경고로 둔다.
-        severity = Severity.ERROR if func == "SUM" else Severity.WARNING
+        # 거래 기록(fact)의 측정값을 복제된 채 SUM하면 확실한 오답이라 차단한다.
+        # AVG·COUNT, 그리고 상품 무게처럼 속성(dimension)을 판매 행마다 더하는 것은
+        # 의도일 수 있어 경고로 둔다.
+        source = self.sources[alias]
+        is_dimension = isinstance(source, exp.Table) and self.catalog.is_dimension(source.name)
+        severity = Severity.ERROR if func == "SUM" and not is_dimension else Severity.WARNING
         return Issue("FANOUT_AGGREGATION", severity, message)
 
     def _display_name(self, alias: str) -> str:
@@ -217,6 +223,24 @@ def _derived_unique_keys(child: Scope, catalog: Catalog) -> frozenset[str] | Non
             if grain:
                 return _NEVER_UNIQUE  # grain 컬럼을 일부 버렸으므로 행이 중복될 수 있다
     return None
+
+
+def _measured_columns(arg: exp.Expression):
+    """집계 함수 인자에서 실제로 합산·평균되는 값을 이루는 컬럼만 고른다."""
+    for column in arg.find_all(exp.Column):
+        child, parent = column, column.parent
+        is_condition = False
+        while parent is not None and child is not arg:
+            # CASE WHEN <조건> THEN <값> / IIF(<조건>, ...)의 조건 부분, 또는 비교식 안의 컬럼
+            if isinstance(parent, exp.If) and parent.this is child:
+                is_condition = True
+                break
+            if isinstance(parent, exp.Predicate):
+                is_condition = True
+                break
+            child, parent = parent, parent.parent
+        if not is_condition:
+            yield column
 
 
 def _conjuncts(node: exp.Expression | None):

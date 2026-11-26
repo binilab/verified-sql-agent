@@ -20,6 +20,7 @@ def test_catalog_covers_every_table_and_column(catalog, mini_db_path):
 def test_grain_and_relationship_columns_exist(catalog):
     for table in catalog.tables.values():
         assert set(table.grain) <= set(table.columns), table.name
+        assert table.kind in {"fact", "dimension"}, table.name
 
     for pair in catalog.relationships:
         for ref in pair:
