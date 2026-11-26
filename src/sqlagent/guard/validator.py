@@ -6,6 +6,7 @@
   3. 종류: 읽기 전용 조회(SELECT/WITH/UNION)인가, 내부에 쓰기 구문이 없는가
   4. 함수: 파일 접근·확장 로딩 함수를 쓰지 않는가
   5. 스키마: 존재하는 테이블·컬럼만 참조하는가 (없으면 비슷한 이름을 제안)
+  6. 집계: 실행은 되지만 숫자가 틀리는 패턴이 없는가 (aggregation.py)
 
 문제를 발견하면 '무엇이 왜 틀렸고 어떻게 고치는지'를 메시지로 남겨
 에이전트가 그대로 LLM에게 전달해 SQL을 고치게 한다.
@@ -22,6 +23,7 @@ from sqlglot.errors import OptimizeError, ParseError
 from sqlglot.optimizer.qualify import qualify
 
 from sqlagent.db import DENIED_FUNCTIONS
+from sqlagent.guard.aggregation import lint
 from sqlagent.guard.report import GuardReport, Issue, Severity
 from sqlagent.semantic import Catalog
 
@@ -64,7 +66,10 @@ class SQLGuard:
         if not report.ok:
             return report
 
-        self._qualify(tree, report)
+        qualified = self._qualify(tree, report)
+        if qualified is not None:
+            # 6. 실행은 되지만 숫자가 틀리는 SQL인지 검사 (aggregation.py)
+            report.issues.extend(lint(tree, qualified, self.schema, self.catalog))
         return report
 
     # ---- 1~2. 문법과 문장 수 ----
