@@ -7,7 +7,7 @@ import pytest
 
 from fakes import ScriptedLLM, text, tool
 from sqlagent.agent import SQLAgent
-from sqlagent.db import ReadOnlyDatabase
+from sqlagent.db import QueryError, ReadOnlyDatabase
 from sqlagent.llm import LLMError, LLMResponse, Usage
 
 REVENUE_SQL = (
@@ -189,3 +189,43 @@ def test_numbers_missing_from_the_result_are_flagged_in_the_answer(db):
     result = agent.ask("매출 알려줘")
     assert result.ungrounded_numbers == ["17.5%"]
     assert any("17.5%" in w for w in result.warnings)
+
+
+def test_unexpected_errors_never_crash_the_caller(db):
+    class ExplodingLLM:
+        model = "exploding"
+
+        def create(self, **_):
+            raise RuntimeError("boom")
+
+    result = SQLAgent(ExplodingLLM(), db).ask("질문")
+    assert result.status == "failed" and "RuntimeError" in result.error
+
+
+def test_value_lookup_db_error_is_returned_to_the_model(db):
+    class FailingLookupDB(ReadOnlyDatabase):
+        def execute(self, sql, params=()):
+            if "LIKE" in sql:
+                raise QueryError("제한 시간을 넘겨 중단했습니다.")
+            return super().execute(sql, params)
+
+    llm = ScriptedLLM(
+        [
+            [tool("list_column_values", table="orders", column="order_status", keyword="")],
+            [tool("decline", reason="확인 불가")],
+        ]
+    )
+    SQLAgent(llm, FailingLookupDB(db.db_path)).ask("상태 값")
+    feedback = llm.requests[1]["messages"][-1]["content"][0]
+    assert feedback["is_error"] is True and "DB 오류" in feedback["content"]
+
+
+def test_malformed_tool_arguments_are_tolerated(db):
+    agent, _ = make_agent(
+        db,
+        [
+            [tool("submit_sql", sql="SELECT COUNT(*) AS n FROM orders", assumptions="단일 문자열")],
+            [text("4건입니다.")],
+        ],
+    )
+    assert agent.ask("주문 수").assumptions == ["단일 문자열"]

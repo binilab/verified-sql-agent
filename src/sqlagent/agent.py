@@ -142,6 +142,9 @@ class SQLAgent:
                     )
         except LLMError as exc:
             result.error = str(exc)
+        except Exception as exc:  # 서비스 경계: 어떤 오류든 '실패' 결과로 돌려준다
+            result.status = "failed"
+            result.error = f"예상치 못한 오류: {type(exc).__name__}: {exc}"
         result.latency_s = time.perf_counter() - started
         return result
 
@@ -195,6 +198,7 @@ class SQLAgent:
             if final is not None:
                 return final
             messages.append({"role": "user", "content": tool_results})
+            nudged = False  # 도구를 다시 쓰기 시작했으면 마무리 안내 기회를 다시 준다
 
         result.error = f"{self.max_steps}번의 시도 안에 최종 SQL을 제출하지 못했습니다."
         return None
@@ -203,6 +207,8 @@ class SQLAgent:
         self, name: str, args: dict[str, Any], result: AgentResult
     ) -> tuple[str, bool, _Submitted | _Declined | None]:
         """도구 하나를 실행하고 (LLM에게 돌려줄 내용, 오류 여부, 종료 신호)를 반환한다."""
+        if not isinstance(args, dict):
+            args = {}
         if name == "list_column_values":
             return (*self._list_column_values(args, result), None)
         if name == "run_sql":
@@ -213,7 +219,8 @@ class SQLAgent:
             if is_error or executed is None:
                 return content, True, None
             report, query_result = executed
-            assumptions = [str(a) for a in args.get("assumptions") or []]
+            raw = args.get("assumptions") or []
+            assumptions = [str(a) for a in raw] if isinstance(raw, list) else [str(raw)]
             result.steps[-1].outcome = "submitted"
             warnings = [w.message for w in report.warnings]
             return content, False, _Submitted(report.sql, assumptions, query_result, warnings)
@@ -259,7 +266,11 @@ class SQLAgent:
             f"WHERE ? = '' OR \"{column}\" LIKE '%' || ? || '%' "
             "GROUP BY 1 ORDER BY n DESC LIMIT 50"
         )
-        values = self.db.execute(sql, (keyword, keyword))
+        try:
+            values = self.db.execute(sql, (keyword, keyword))
+        except QueryError as exc:
+            result.steps.append(Step("list_column_values", args, "db_error", str(exc)))
+            return f"[DB 오류] {exc}", True
         result.steps.append(Step("list_column_values", args, "ok", f"{values.row_count}개 값"))
         return values.to_markdown(max_rows=50), False
 

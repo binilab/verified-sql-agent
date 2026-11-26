@@ -88,8 +88,13 @@ def _write_attempts(result: AgentResult) -> int:
 
 
 def run_case(agent: SQLAgent, case: EvalCase, golds: list[QueryResult]) -> CaseResult:
-    result = agent.ask(case.question)
-    correct, reason = judge(case, result, golds)
+    # 한 문항의 오류가 전체 평가를 멈추지 않도록, 예외도 '실패' 결과로 기록한다.
+    try:
+        result = agent.ask(case.question)
+        correct, reason = judge(case, result, golds)
+    except Exception as exc:
+        result = AgentResult(case.question, "failed", error=f"{type(exc).__name__}: {exc}")
+        correct, reason = False, f"평가 중 오류: {type(exc).__name__}"
     blocked_codes = [
         code
         for step in result.steps

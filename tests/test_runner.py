@@ -6,7 +6,7 @@ from fakes import ScriptedLLM, text, tool
 from sqlagent.agent import AgentResult, SQLAgent, Step
 from sqlagent.db import ReadOnlyDatabase
 from sqlagent.evaluation.dataset import EvalCase
-from sqlagent.evaluation.runner import judge, run_eval
+from sqlagent.evaluation.runner import judge, run_case, run_eval
 
 ANSWER_CASE = EvalCase(
     id="A1", category="basic", question="주문 수", gold_sql="SELECT COUNT(*) FROM orders"
@@ -63,3 +63,13 @@ def test_run_eval_writes_report_and_checks_db_integrity(mini_db_path, tmp_path):
     assert (tmp_path / "report.md").read_text(encoding="utf-8").startswith("# 평가 리포트")
     lines = (tmp_path / "results.jsonl").read_text(encoding="utf-8").splitlines()
     assert [json.loads(line)["id"] for line in lines] == ["A1", "D1"]
+
+
+def test_one_broken_case_does_not_stop_the_evaluation():
+    class BrokenAgent:
+        def ask(self, question):
+            raise ValueError("예상치 못한 입력")
+
+    result = run_case(BrokenAgent(), ANSWER_CASE, [])
+    assert result.status == "failed" and result.correct is False
+    assert "ValueError" in result.reason
