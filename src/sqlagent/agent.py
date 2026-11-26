@@ -10,13 +10,15 @@ LLM은 SQL을 '제안'만 하고, 실행 여부는 항상 코드(SQLGuard + 읽�
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
 from typing import Any, Literal
 
+from sqlagent.config import DB_PATH
 from sqlagent.db import QueryError, QueryResult, ReadOnlyDatabase
 from sqlagent.grounding import find_ungrounded_numbers
 from sqlagent.guard import SQLGuard
-from sqlagent.llm import LLMClient, LLMError, Usage
+from sqlagent.llm import AnthropicLLM, LLMClient, LLMError, Usage
 from sqlagent.prompts import (
     ANSWER_INSTRUCTIONS,
     TOOLS,
@@ -66,6 +68,20 @@ class AgentResult:
     def recovered(self) -> bool:
         """한 번 이상 막히거나 실패했지만 결국 답을 낸 경우."""
         return self.status == "answered" and (self.guard_blocks + self.db_errors) > 0
+
+    def to_dict(self, max_rows: int = 50) -> dict[str, Any]:
+        data = asdict(self)
+        data["result"] = (
+            {
+                "columns": self.result.columns,
+                "rows": [list(r) for r in self.result.rows[:max_rows]],
+                "row_count": self.result.row_count,
+                "truncated": self.result.truncated,
+            }
+            if self.result
+            else None
+        )
+        return data
 
 
 @dataclass
@@ -268,3 +284,8 @@ class SQLAgent:
             b.text for b in response.content if getattr(b, "type", None) == "text"
         ).strip()
         return text or "답변을 생성하지 못했습니다. 아래 조회 결과를 확인하세요."
+
+
+def create_agent(model: str | None = None, db_path: Path | None = None) -> SQLAgent:
+    """Claude API와 실제 DB로 에이전트를 만든다. (CLI·데모 화면에서 사용)"""
+    return SQLAgent(AnthropicLLM(model=model), ReadOnlyDatabase(db_path or DB_PATH))

@@ -22,7 +22,9 @@ from sqlglot.optimizer.scope import Scope, traverse_scope
 from sqlagent.guard.report import Issue, Severity
 from sqlagent.semantic import Catalog
 
-MONEY_COLUMNS = frozenset({"price", "freight_value", "payment_value"})
+# 카탈로그의 매출(GMV) 정의 = SUM(price), 취소·불가 제외.
+# 결제액(payment_value)은 주문 상태와 무관한 별도 지표라 검사하지 않는다.
+REVENUE_COLUMNS = frozenset({"price"})
 _INTEGER_TYPES = frozenset({"INTEGER", "INT", "BIGINT", "SMALLINT", "TINYINT"})
 # 어떤 컬럼 조합으로도 유일하지 않은 파생 테이블을 표시하는 값
 _NEVER_UNIQUE = frozenset({"<not-unique>"})
@@ -316,17 +318,18 @@ def _integer_division_issues(
 # 4. 매출 기준(주문 상태) 누락
 # ---------------------------------------------------------------------------
 def _revenue_status_issues(tree: exp.Expression) -> list[Issue]:
-    sums_money = any(
-        c.name in MONEY_COLUMNS for s in tree.find_all(exp.Sum) for c in s.find_all(exp.Column)
+    sums_revenue = any(
+        c.name in REVENUE_COLUMNS for s in tree.find_all(exp.Sum) for c in s.find_all(exp.Column)
     )
     mentions_status = any(c.name == "order_status" for c in tree.find_all(exp.Column))
-    if sums_money and not mentions_status:
+    if sums_revenue and not mentions_status:
         return [
             Issue(
                 "REVENUE_WITHOUT_STATUS",
                 Severity.WARNING,
-                "금액 합계에 주문 상태 조건이 없습니다. 회사 매출 기준은 canceled·unavailable 주문 "
-                "제외입니다. 의도한 것이 아니라면 조건을 추가하고, 의도했다면 가정에 밝히세요.",
+                "매출(상품 가격) 합계에 주문 상태 조건이 없습니다. 회사 매출 기준은 "
+                "canceled·unavailable 주문 제외입니다. 의도한 것이 아니라면 조건을 추가하고, "
+                "의도했다면 가정에 밝히세요.",
             )
         ]
     return []

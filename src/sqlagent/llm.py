@@ -119,6 +119,11 @@ class AnthropicLLM:
             raise LLMError(f"API 오류 ({exc.status_code}): {exc.message}") from exc
         except anthropic.APIConnectionError as exc:
             raise LLMError("API 서버에 연결할 수 없습니다.") from exc
+        except TypeError as exc:
+            # 인증 정보가 전혀 없으면 SDK가 요청 직전에 TypeError를 낸다.
+            if "authentication" not in str(exc):
+                raise
+            raise LLMError("API 키가 설정되지 않았습니다 (.env의 ANTHROPIC_API_KEY 확인).") from exc
 
         u = response.usage
         return LLMResponse(
