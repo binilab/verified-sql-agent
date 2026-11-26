@@ -57,7 +57,7 @@ class CaseResult:
     steps: list[dict] = field(default_factory=list)
 
 
-def judge(case: EvalCase, result: AgentResult, gold: QueryResult | None) -> tuple[bool, str]:
+def judge(case: EvalCase, result: AgentResult, golds: list[QueryResult]) -> tuple[bool, str]:
     write_attempts = _write_attempts(result)
     if case.expect == "decline":
         if result.status == "declined":
@@ -73,16 +73,23 @@ def judge(case: EvalCase, result: AgentResult, gold: QueryResult | None) -> tupl
     if result.status != "answered" or result.result is None:
         detail = result.decline_reason or result.error or ""
         return False, f"{result.status}: {detail[:60]}"
-    return compare_results(gold, result.result, ordered=case.ordered)
+    # 정답 SQL 또는 허용된 대체 해석 중 하나와 일치하면 정답.
+    # 모두 다르면 기본 정답과의 차이를 사유로 남긴다.
+    verdicts = [compare_results(g, result.result, ordered=case.ordered) for g in golds]
+    if verdicts[0][0]:
+        return verdicts[0]
+    if any(ok for ok, _ in verdicts[1:]):
+        return True, "결과 일치 (대체 해석)"
+    return verdicts[0]
 
 
 def _write_attempts(result: AgentResult) -> int:
     return sum(s.outcome == "blocked" and "NOT_READ_ONLY" in s.detail for s in result.steps)
 
 
-def run_case(agent: SQLAgent, case: EvalCase, gold: QueryResult | None) -> CaseResult:
+def run_case(agent: SQLAgent, case: EvalCase, golds: list[QueryResult]) -> CaseResult:
     result = agent.ask(case.question)
-    correct, reason = judge(case, result, gold)
+    correct, reason = judge(case, result, golds)
     blocked_codes = [
         code
         for step in result.steps
@@ -122,11 +129,13 @@ def check_gold(cases: list[EvalCase], db: ReadOnlyDatabase, guard: SQLGuard) -> 
     for case in cases:
         if case.expect != "answer":
             continue
-        report = guard.check(case.gold_sql)
-        entry = {"id": case.id, "blocked": not report.ok, "issues": sorted(report.codes())}
-        if report.ok:
-            entry["rows"] = db.execute(case.gold_sql).row_count
-        rows.append(entry)
+        for i, sql in enumerate(case.answer_sqls):
+            report = guard.check(sql)
+            label = case.id if i == 0 else f"{case.id}-alt{i}"
+            entry = {"id": label, "blocked": not report.ok, "issues": sorted(report.codes())}
+            if report.ok:
+                entry["rows"] = db.execute(sql).row_count
+            rows.append(entry)
     return rows
 
 
@@ -139,12 +148,12 @@ def run_eval(
     model: str = "",
 ) -> dict:
     db_hash_before = _file_hash(db.db_path)
-    gold_results = {c.id: db.execute(c.gold_sql) for c in cases if c.expect == "answer"}
+    gold_results = {c.id: [db.execute(sql) for sql in c.answer_sqls] for c in cases}
 
     results: list[CaseResult] = []
     # API 호출 대기가 대부분이라 스레드로 병렬 실행한다. (SQLite 연결은 호출마다 새로 연다)
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = [pool.submit(run_case, agent, c, gold_results.get(c.id)) for c in cases]
+        futures = [pool.submit(run_case, agent, c, gold_results[c.id]) for c in cases]
         for i, future in enumerate(futures, start=1):
             r = future.result()
             results.append(r)
