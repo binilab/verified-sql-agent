@@ -4,6 +4,8 @@ from pathlib import Path
 import pytest
 
 from sqlagent.data.build_db import SCHEMA_PATH
+from sqlagent.db import ReadOnlyDatabase
+from sqlagent.guard import SQLGuard
 from sqlagent.semantic import Catalog
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -24,3 +26,8 @@ def mini_db_path(tmp_path_factory) -> Path:
 @pytest.fixture(scope="session")
 def catalog() -> Catalog:
     return Catalog.load()
+
+
+@pytest.fixture(scope="session")
+def guard(mini_db_path, catalog) -> SQLGuard:
+    return SQLGuard(ReadOnlyDatabase(mini_db_path).column_types(), catalog)
