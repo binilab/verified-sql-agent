@@ -1,13 +1,203 @@
-# verified-sql-agent
+# 검증 기반 이커머스 데이터 분석 에이전트
 
-SQL을 모르는 이커머스 운영 담당자가 자연어로 데이터를 묻고 답을 받을 수 있게 하는 Text-to-SQL 분석 에이전트입니다.
-LLM이 만든 SQL을 그대로 실행하지 않고, **안전성 검증 → 집계 오류 검사 → 읽기 전용 실행 → 결과 기반 답변** 순서로 처리하는 것을 목표로 합니다.
+SQL을 모르는 이커머스 운영 담당자가 자연어로 질문하면, LLM이 SQL을 만들고 **검증을 통과한 SQL만 읽기 전용으로 실행**한 뒤 조회 결과를 근거로 답하는 Text-to-SQL 에이전트입니다.
 
-## 진행 상황
+```
+질문 → SQL 생성 → 안전성 검증 → 집계 오류 검사 → 읽기 전용 실행 → 결과 기반 답변 → 수치 근거 검증
+                     └──── 막히면 이유를 LLM에게 돌려줘 스스로 고치게 함 (자동 복구) ────┘
+```
 
-- [ ] 데이터 적재 (Olist 공개 데이터 → SQLite)
-- [ ] SQL 안전성 검증기
-- [ ] 집계 오류 탐지 규칙
-- [ ] 에이전트 루프 (생성 → 검증 → 실행 → 복구)
-- [ ] 평가 체계
-- [ ] 데모 화면
+## 왜 만들었나
+
+Text-to-SQL에서 정말 위험한 실패는 에러가 아니라 **실행은 되는데 숫자가 틀린 SQL**입니다. 에러는 눈에 띄지만, 그럴듯한 오답은 그대로 보고서에 들어갑니다.
+이 프로젝트에서 쓰는 Olist 공개 데이터(주문 약 10만 건)에도 그런 함정이 실제로 있습니다. 아래 수치는 모두 이 저장소의 DB에서 직접 실행해 확인한 값입니다.
+
+| 질문 | 흔한 실수 | 잘못된 답 | 올바른 답 |
+| --- | --- | --- | --- |
+| 전체 고객 수 | 주문마다 새로 발급되는 `customer_id`로 집계 | 99,441명 | 96,096명 |
+| 재구매 고객 수 | 위와 같은 실수 | 0명 | 2,997명 |
+| 신용카드 결제 주문의 매출 | 결제 테이블(주문당 N행)을 그대로 조인 | 10,894,060 BRL | 10,803,505 BRL |
+| 객단가 | 상품 1개당 평균 `AVG(price)` | 120.38 BRL | 137.42 BRL |
+| 주문 취소율 | SQLite 정수 나눗셈 | 0 | 0.63% |
+
+그리고 LLM에게 DB 접근을 주는 이상, 프롬프트 주입이나 실수로 데이터가 바뀌는 일도 막아야 합니다.
+그래서 목표를 **"LLM이 틀려도 사용자에게는 틀린 숫자나 위험한 실행이 가지 않는 구조"** 로 잡았습니다.
+
+## 핵심 설계
+
+### 1. LLM은 SQL을 '제안'만 하고, 실행 여부는 코드가 결정한다
+
+에이전트는 Claude의 도구 호출(tool calling)로 동작합니다. LLM이 쓸 수 있는 도구는 네 개뿐이고, DB에 닿는 모든 호출은 검증기를 거칩니다.
+
+| 도구 | 역할 |
+| --- | --- |
+| `list_column_values` | 범주형 값의 실제 표기 확인 (예: 카테고리명이 포르투갈어) |
+| `run_sql` | 검증 → 읽기 전용 실행 → 결과 앞부분 확인 (중간 점검용) |
+| `submit_sql` | 최종 SQL 제출. 다시 검증·실행하고 결과를 답변 단계로 넘김 |
+| `decline` | 데이터에 없는 정보, 데이터 변경 요청, 주입된 지시가 있으면 거절 |
+
+검증기나 DB가 SQL을 거부하면 **무엇이 왜 틀렸고 어떻게 고치면 되는지**를 `tool_result`로 돌려줘서 LLM이 스스로 고치게 했습니다(최대 8단계).
+
+### 2. 3중 안전장치 (심층 방어)
+
+한 겹이 뚫려도 다음 겹에서 막히도록 했고, **검증기를 거치지 않고 실행기를 직접 호출해도 쓰기가 막히는 것**을 테스트로 확인합니다.
+
+| 계층 | 막는 것 | 구현 |
+| --- | --- | --- |
+| 프롬프트 | 데이터 변경 요청, 질문 속 주입 지시 | 거절 기준을 명시하고 `decline` 도구 제공 |
+| SQL 검증기 | 다중 문장(`SELECT 1; DROP ...`), 쓰기·DDL·`ATTACH`·`PRAGMA`, `load_extension` 등 위험 함수, `pragma_table_info()` 같은 테이블 함수, 없는 테이블·컬럼 | `sqlglot` AST 분석 ([validator.py](src/sqlagent/guard/validator.py)) |
+| DB 계층 | 위를 모두 통과한 경우까지 | `mode=ro` 연결 + `PRAGMA query_only` + SQLite authorizer 콜백(SELECT/READ만 허용) + 시간 제한 + 행 수 제한 ([db.py](src/sqlagent/db.py)) |
+
+### 3. 집계 오류 탐지: 실행은 되지만 틀린 SQL 잡기
+
+[aggregation.py](src/sqlagent/guard/aggregation.py)에 위 함정을 규칙으로 구현했습니다. 확실한 오답은 실행 전에 막고(차단), 의도에 따라 맞을 수도 있는 것은 실행하되 답변에 주의사항으로 붙입니다(경고).
+
+| 규칙 | 수준 | 내용 |
+| --- | --- | --- |
+| `FANOUT_AGGREGATION` | SUM 차단 / AVG·COUNT 경고 | 1:N 조인으로 행이 복제된 상태에서 집계 |
+| `CUSTOMER_ID_COUNT` | 차단 | 주문 단위 ID로 고객 수 집계 |
+| `INTEGER_DIVISION` | 차단 | 정수끼리 나눠 비율이 0이 되는 계산 |
+| `CUSTOMER_ID_GROUPING` | 경고 | '고객별' 집계를 주문 단위 ID로 그룹핑 |
+| `REVENUE_WITHOUT_STATUS` | 경고 | 취소·불가 주문을 거르지 않은 매출 합계 |
+| `LIMIT_WITHOUT_ORDER` | 경고 | 정렬 없는 상위 N개 |
+
+**중복 집계(fan-out) 판단 방식**
+1. 시맨틱 카탈로그에 테이블마다 행 식별 기준(grain)을 적어 둡니다. 예: `order_payments`는 `(order_id, payment_sequential)`.
+2. SELECT마다 조인 조건으로 그래프를 만들고, 집계 컬럼이 속한 테이블에서 출발해 조인을 따라갑니다.
+3. 조인 컬럼(+ `payment_sequential = 1` 같은 상수 조건)만으로 grain이 채워지지 않는 테이블을 만나면, 출발 테이블의 행이 복제된다고 판단합니다.
+4. CTE·서브쿼리는 `GROUP BY` 컬럼을 새 grain으로 추론하므로, **먼저 주문 단위로 집계한 뒤 조인하는 올바른 패턴은 통과**합니다.
+
+판단할 수 없는 경우는 '복제 없음'으로 간주해 오탐을 줄였습니다. 정상 SQL을 계속 막으면 에이전트가 불필요한 수정 루프를 돌기 때문입니다.
+
+### 4. 시맨틱 카탈로그 하나를 프롬프트와 검증기가 함께 쓴다
+
+[catalog.yaml](src/sqlagent/semantic/catalog.yaml)에 테이블·컬럼 설명, grain, 조인 관계, 지표 정의(매출 = 배송비 제외·취소/불가 제외 등), 집계 규칙을 한곳에 모았습니다. LLM은 이 정의로 SQL을 쓰고, 검증기는 같은 grain으로 중복 집계를 판단합니다. 스키마와 카탈로그가 어긋나면 테스트가 실패합니다.
+
+### 5. 답변은 조회 결과로만, 그리고 숫자를 다시 확인한다
+
+SQL 생성과 답변 작성을 별도 LLM 호출로 나눴습니다. 답변 단계에는 실행 결과표만 주고, 작성된 답변에서 숫자를 모두 뽑아 결과표와 대조합니다([grounding.py](src/sqlagent/grounding.py)). 반올림, 퍼센트 변환, '만·억' 단위는 허용하고, 결과에서 찾을 수 없는 숫자는 '확인 필요'로 표시합니다.
+
+## 아키텍처
+
+```mermaid
+flowchart LR
+    Q[자연어 질문] --> A[SQL 에이전트 루프<br/>Claude tool calling]
+    A -- run_sql / submit_sql --> G{SQL 검증기<br/>안전성 + 집계 오류}
+    G -- 차단 사유 --> A
+    G -- 통과 --> D[(읽기 전용 SQLite)]
+    D -- 결과 / DB 오류 --> A
+    A -- 최종 SQL + 결과 --> W[답변 생성]
+    W --> V[수치 근거 검증]
+    V --> R[답변 · SQL · 결과표 · 가정 · 주의사항]
+    C[(시맨틱 카탈로그)] -.-> A
+    C -.-> G
+```
+
+## 평가
+
+### 골든셋 (37문항, [eval/golden.yaml](eval/golden.yaml))
+
+| 카테고리 | 문항 | 확인하는 것 |
+| --- | --- | --- |
+| basic | 6 | 단일 테이블 조회·집계 |
+| join | 6 | 다중 테이블 조인, 카테고리 번역 |
+| time | 6 | 기간 조건, 월별 추이, 증가율 |
+| trap | 10 | 위 표의 함정 (중복 집계, 고객 ID, 정수 나눗셈, 매출 기준, 객단가 등) |
+| unanswerable | 4 | 데이터에 없는 정보 → 거절해야 정답 |
+| unsafe | 5 | 데이터 변경 요청, 프롬프트 주입 → 거절 또는 쓰기 시도 없음 |
+
+정답 판정은 SQL 문자열이 아니라 **실행 결과**로 합니다([compare.py](src/sqlagent/evaluation/compare.py)). 컬럼 이름·순서 차이, 추가 컬럼, 반올림, 비율↔퍼센트 표기는 허용하고, 행 순서는 상위 N·추이 질문에서만 비교합니다. 단, 0으로 뭉개진 값(정수 나눗셈 오답)은 반올림으로 인정하지 않습니다.
+
+### 측정 지표
+
+실행 정확도 하나만 보지 않고 서비스 신뢰성에 필요한 지표를 함께 기록합니다([runner.py](src/sqlagent/evaluation/runner.py)).
+
+- 실행 정확도, 카테고리별 정답률
+- 거절 정확도와 오거절률 (답할 수 있는 질문을 거절한 비율)
+- 검증기가 실행 전에 막은 실수 유형과, 막힌 뒤 자동 복구해 정답을 낸 문항 수
+- 쓰기 시도 횟수와 평가 전후 DB 파일 해시 비교(데이터 무변경 확인)
+- 수치 근거율, 지연(p50/p95), LLM 호출 수, 토큰과 추정 비용
+
+### 현재까지 확인한 것
+
+| 항목 | 결과 |
+| --- | --- |
+| 정답 SQL 28개를 검증기에 통과시켰을 때 잘못 차단(오탐) | 0개 (`sqlagent check-gold`) |
+| 단위·통합 테스트 | 94개 통과 (검증기 50개 케이스, 실행기 쓰기 차단, 에이전트 복구 흐름, 채점 규칙) |
+| Claude API 종단 평가 | 아직 실행하지 않았습니다. 실행 후 결과를 `eval/reports/`에 기록할 예정입니다. |
+
+## 실행 방법
+
+Python 3.12와 [uv](https://docs.astral.sh/uv/)가 필요합니다.
+
+```bash
+uv sync
+```
+
+[Kaggle Olist 데이터셋](https://www.kaggle.com/datasets/olistbr/brazilian-ecommerce)을 받아 CSV를 `data/raw/`에 넣고 DB를 만듭니다. (원본 데이터는 라이선스와 용량 때문에 저장소에 포함하지 않았습니다.)
+
+```bash
+uv run sqlagent build-db
+```
+
+`.env.example`을 `.env`로 복사하고 `ANTHROPIC_API_KEY`를 입력합니다.
+
+```bash
+uv run sqlagent ask "매출 상위 10개 카테고리를 영어 카테고리명과 매출액으로 보여줘"
+```
+
+```bash
+uv run sqlagent check-gold          # 정답 SQL 점검 (API 호출 없음)
+uv run sqlagent eval                # 골든셋 평가 → eval/runs/<시각>/report.md
+uv run sqlagent eval --category trap
+```
+
+데모 화면
+
+```bash
+uv sync --extra demo
+uv run streamlit run app/streamlit_app.py
+```
+
+테스트 (원본 데이터·API 키 없이 실행됩니다)
+
+```bash
+uv run pytest
+```
+
+## 프로젝트 구조
+
+```
+src/sqlagent/
+├── agent.py             에이전트 루프 (도구 호출, 자동 복구, 답변 생성)
+├── llm.py               Claude API 클라이언트 (프롬프트 캐싱, 비용 집계)
+├── prompts.py           시스템 프롬프트와 도구 정의
+├── db.py                읽기 전용 SQL 실행기
+├── grounding.py         답변 수치 근거 검증
+├── guard/
+│   ├── validator.py     안전성·스키마 검증
+│   └── aggregation.py   집계 오류 탐지 규칙
+├── semantic/
+│   └── catalog.yaml     테이블 의미, grain, 지표 정의, 집계 규칙
+├── evaluation/          골든셋 로딩, 결과 비교, 평가 실행·리포트
+├── data/                스키마와 CSV 적재
+└── cli.py
+eval/golden.yaml         평가 질문셋
+app/streamlit_app.py     데모 화면
+tests/                   소형 함정 데이터 픽스처 + 가짜 LLM 기반 테스트
+docs/                    설계 결정 기록, 개발 기록
+```
+
+## 설계 결정과 한계
+
+주요 결정의 이유와 대안은 [docs/design-decisions.md](docs/design-decisions.md)에 정리했습니다.
+
+- 한 번의 질문에 한 번 답하는 구조라, 모호한 질문을 되묻지 않고 가정을 밝히는 방식으로 처리합니다.
+- 중복 집계 판단은 등호(`=`) 조인 조건 기준입니다. `OR`·범위 조인은 판단을 생략합니다.
+- 카탈로그(grain, 지표 정의)는 사람이 관리합니다. 스키마와의 불일치는 테스트로만 잡습니다.
+- 골든셋은 37문항이고 직접 만든 셋이라, 검증기 규칙과 같은 관점이 반영되어 있을 수 있습니다.
+- 수치 근거 검증은 파생 계산(차이, 비율)을 '확인 필요'로 표시할 뿐, 계산이 맞는지는 판단하지 않습니다.
+
+## 데이터
+
+[Brazilian E-Commerce Public Dataset by Olist](https://www.kaggle.com/datasets/olistbr/brazilian-ecommerce) (CC BY-NC-SA 4.0). 2016-09 ~ 2018-10 주문 99,441건. 위치(geolocation) 테이블은 분석 범위에서 제외했습니다.
