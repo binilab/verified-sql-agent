@@ -1,0 +1,141 @@
+# 시맨틱 카탈로그
+# 테이블·컬럼의 의미, 데이터 단위(grain), 조인 관계, 지표 정의를 한곳에 모은다.
+# LLM 프롬프트와 SQL 검증기(중복 집계 탐지)가 이 파일 하나를 함께 참조한다.
+#
+# grain: 테이블에서 한 행을 유일하게 식별하는 컬럼 목록.
+#        "이 컬럼으로 조인하면 행이 늘어나는가?"를 판단하는 기준이 된다.
+
+tables:
+  orders:
+    description: 주문 1건당 1행. 주문 상태와 구매·승인·배송 시각을 담는다.
+    grain: [order_id]
+    columns:
+      order_id: 주문 ID
+      customer_id: 주문 단위 고객 ID (customers.customer_id와 1:1)
+      order_status: "주문 상태 — delivered, shipped, invoiced, processing, approved, created, canceled, unavailable"
+      order_purchase_timestamp: 구매 시각 ('YYYY-MM-DD HH:MM:SS' 텍스트)
+      order_approved_at: 결제 승인 시각
+      order_delivered_carrier_date: 물류사 인계 시각
+      order_delivered_customer_date: 고객 수령 시각 (미배송이면 NULL)
+      order_estimated_delivery_date: 구매 시점에 안내한 예상 배송일
+
+  order_items:
+    description: 주문에 담긴 상품 1개당 1행. 같은 상품을 2개 사면 2행이 된다. orders와 1:N.
+    grain: [order_id, order_item_id]
+    columns:
+      order_id: 주문 ID
+      order_item_id: 주문 내 상품 순번 (1부터 시작)
+      product_id: 상품 ID
+      seller_id: 판매자 ID
+      shipping_limit_date: 판매자 출고 기한
+      price: 상품 가격 (BRL, 배송비 제외)
+      freight_value: 이 상품에 배분된 배송비 (BRL)
+
+  order_payments:
+    description: 결제 수단 1건당 1행. 주문 1건을 바우처+카드처럼 나눠 결제하면 여러 행이 된다. orders와 1:N.
+    grain: [order_id, payment_sequential]
+    columns:
+      order_id: 주문 ID
+      payment_sequential: 주문 내 결제 순번
+      payment_type: "결제 수단 — credit_card, boleto(브라질 무통장 결제), voucher, debit_card, not_defined"
+      payment_installments: 할부 개월 수
+      payment_value: 결제 금액 (BRL, 상품가+배송비 기준)
+
+  order_reviews:
+    description: 리뷰 1건당 1행. 주문 1건에 리뷰가 여러 개인 경우가 있다(547건). orders와 1:N.
+    grain: [review_id, order_id]
+    columns:
+      review_id: 리뷰 ID (원본에 중복 존재)
+      order_id: 주문 ID
+      review_score: 만족도 점수 1~5
+      review_comment_title: 리뷰 제목 (포르투갈어, 대부분 NULL)
+      review_comment_message: 리뷰 본문 (포르투갈어, 절반 이상 NULL)
+      review_creation_date: 리뷰 요청 발송일
+      review_answer_timestamp: 고객 리뷰 작성 시각
+
+  customers:
+    description: 주문 단위 고객 정보. 주문 1건마다 customer_id가 새로 발급되므로 행 수 = 주문 수다.
+    grain: [customer_id]
+    columns:
+      customer_id: 주문 단위 고객 ID (고객 수를 세는 데 쓰면 안 됨)
+      customer_unique_id: 실제 고객 식별 ID (고객 수·재구매 분석은 이 컬럼 기준)
+      customer_zip_code_prefix: 우편번호 앞 5자리
+      customer_city: 도시 (소문자 포르투갈어, 예 sao paulo)
+      customer_state: 주 약어 (예 SP, RJ, MG)
+
+  products:
+    description: 상품 1개당 1행.
+    grain: [product_id]
+    columns:
+      product_id: 상품 ID
+      product_category_name: 카테고리명 (포르투갈어, 610개 상품은 NULL)
+      product_name_length: 상품명 글자 수
+      product_description_length: 상품 설명 글자 수
+      product_photos_qty: 상품 사진 수
+      product_weight_g: 무게 (g)
+      product_length_cm: 길이 (cm)
+      product_height_cm: 높이 (cm)
+      product_width_cm: 너비 (cm)
+
+  sellers:
+    description: 판매자 1명당 1행.
+    grain: [seller_id]
+    columns:
+      seller_id: 판매자 ID
+      seller_zip_code_prefix: 우편번호 앞 5자리
+      seller_city: 도시
+      seller_state: 주 약어
+
+  category_translation:
+    description: 포르투갈어 카테고리명 → 영어 카테고리명 매핑. 2개 카테고리는 매핑이 없다.
+    grain: [product_category_name]
+    columns:
+      product_category_name: 카테고리명 (포르투갈어)
+      product_category_name_english: 카테고리명 (영어, 예 health_beauty)
+
+relationships:
+  - [orders.customer_id, customers.customer_id]
+  - [order_items.order_id, orders.order_id]
+  - [order_payments.order_id, orders.order_id]
+  - [order_reviews.order_id, orders.order_id]
+  - [order_items.product_id, products.product_id]
+  - [order_items.seller_id, sellers.seller_id]
+  - [products.product_category_name, category_translation.product_category_name]
+
+# 운영 담당자가 자주 묻는 지표의 "회사 기준" 정의.
+# 같은 '매출'이라도 기준이 다르면 숫자가 달라지므로, 기준을 고정해 두고 벗어날 때는 답변에 밝힌다.
+metrics:
+  - name: 매출 (GMV)
+    definition: 상품 가격 합계. 배송비 제외. canceled·unavailable 주문 제외.
+    sql: "SUM(order_items.price) ... WHERE orders.order_status NOT IN ('canceled', 'unavailable')"
+  - name: 결제액
+    definition: 고객이 실제 결제한 금액(배송비 포함). 결제 수단별 분석에 사용.
+    sql: SUM(order_payments.payment_value)
+  - name: 주문 수
+    definition: 주문 건수. 상품 행을 조인한 상태라면 DISTINCT가 필요하다.
+    sql: COUNT(DISTINCT orders.order_id)
+  - name: 고객 수
+    definition: 실제 고객 수.
+    sql: COUNT(DISTINCT customers.customer_unique_id)
+  - name: 객단가 (AOV)
+    definition: 매출 ÷ 주문 수. 상품 행을 주문 단위로 먼저 합친 뒤 평균을 낸다.
+    sql: SUM(order_items.price) * 1.0 / COUNT(DISTINCT orders.order_id)
+  - name: 평균 리뷰 점수
+    definition: order_reviews.review_score의 평균.
+    sql: AVG(order_reviews.review_score)
+  - name: 배송 지연율
+    definition: 배송 완료(order_delivered_customer_date가 있는) 주문 중 예상 배송일보다 늦게 도착한 비율.
+    sql: "AVG(CASE WHEN order_delivered_customer_date > order_estimated_delivery_date THEN 1.0 ELSE 0.0 END)"
+  - name: 재구매 고객
+    definition: customer_unique_id 기준 주문이 2건 이상인 고객.
+
+# 집계할 때 반드시 지켜야 하는 규칙. 프롬프트에 그대로 들어간다.
+rules:
+  - order_items와 order_payments(또는 order_reviews)를 그대로 JOIN하면 행이 곱해져 금액·건수가 부풀려진다. 각 테이블을 주문 단위로 먼저 집계(CTE)한 뒤 JOIN한다.
+  - 고객 수는 customers.customer_unique_id로 센다. customer_id는 주문마다 새로 발급된다.
+  - 매출 지표는 canceled, unavailable 주문을 제외하는 것이 기본이다. 다른 기준을 쓰면 가정에 명시한다.
+  - SQLite는 정수끼리 나누면 소수점을 버린다. 비율은 1.0을 곱하거나 CAST(... AS REAL)로 계산한다.
+  - 날짜는 텍스트로 저장되어 있다. 월별 집계는 strftime('%Y-%m', order_purchase_timestamp)를 사용한다.
+  - 데이터 기간은 2016-09 ~ 2018-10이다. 2016년과 2018-09 이후는 주문이 거의 없고 2016-11은 0건이라, 추이 분석은 2017-01 ~ 2018-08 구간이 안전하다.
+  - 카테고리명은 포르투갈어다. 사람이 읽을 결과에는 category_translation을 LEFT JOIN해 영어명을 함께 보여준다.
+  - 금액 단위는 브라질 헤알(BRL)이다.

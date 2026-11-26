@@ -56,7 +56,9 @@ def build_database(raw_dir: Path = RAW_DATA_DIR, db_path: Path = DB_PATH) -> dic
     conn = sqlite3.connect(tmp_path)
     try:
         conn.executescript(SCHEMA_PATH.read_text(encoding="utf-8"))
-        counts = {table: _load_table(conn, table, raw_dir / name) for table, name in RAW_FILES.items()}
+        counts = {
+            table: _load_table(conn, table, raw_dir / name) for table, name in RAW_FILES.items()
+        }
         conn.commit()
         fk_violations = conn.execute("PRAGMA foreign_key_check").fetchall()
         if fk_violations:

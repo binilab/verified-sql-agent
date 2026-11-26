@@ -4,7 +4,9 @@ version = "0.1.0"
 description = "검증 단계를 거쳐 안전하고 정확하게 답하는 이커머스 Text-to-SQL 분석 에이전트"
 readme = "README.md"
 requires-python = ">=3.12"
-dependencies = []
+dependencies = [
+    "pyyaml>=6.0.4",
+]
 
 [project.scripts]
 sqlagent = "sqlagent.cli:main"
