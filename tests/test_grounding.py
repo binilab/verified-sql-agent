@@ -37,3 +37,28 @@ def test_numbers_from_the_question_are_not_flagged():
     result = make_result([(96096,)], columns=("customers",))
     answer = "2018년 1분기 기준 상위 20개 지역의 고객은 96,096명입니다."
     assert find_ungrounded_numbers(answer, result, context="상위 20개 지역") == []
+
+
+COUNT_RESULT = make_result([(13500,)], columns=("orders",))
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "약13,500건입니다.",  # 한글 바로 뒤의 숫자
+        "2017-11-24에 13,500건이 들어왔습니다.",  # 날짜 속 '-24'를 음수로 읽지 않음
+        "2017-01-01 ~ 2018-08-31 기간 주문은 13,500건입니다.",
+        "2017년 11월 24일 주문은 13,500건입니다.",
+        "10:30 기준 13,500건입니다.",
+    ],
+)
+def test_dates_and_korean_text_do_not_cause_false_alarms(answer):
+    assert find_ungrounded_numbers(answer, COUNT_RESULT) == []
+
+
+def test_counts_must_match_exactly_but_money_may_be_rounded():
+    assert find_ungrounded_numbers("주문은 13,499건입니다.", COUNT_RESULT) == ["13,499"]
+
+    revenue = make_result([(13494400.74,)], columns=("revenue",))
+    assert find_ungrounded_numbers("매출은 13,494,401 BRL입니다.", revenue) == []
+    assert find_ungrounded_numbers("매출은 약 1,349만 BRL입니다.", revenue) == []
