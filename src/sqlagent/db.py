@@ -104,14 +104,14 @@ class ReadOnlyDatabase:
             conn.set_authorizer(_authorizer)
         return conn
 
-    def execute(self, sql: str) -> QueryResult:
+    def execute(self, sql: str, params: tuple = ()) -> QueryResult:
         conn = self._connect()
         deadline = time.monotonic() + self.timeout_s
         # SQLite VM 명령 1만 개마다 호출되며, 0이 아닌 값을 반환하면 쿼리가 중단된다.
         conn.set_progress_handler(lambda: int(time.monotonic() > deadline), 10_000)
         started = time.perf_counter()
         try:
-            cursor = conn.execute(sql)
+            cursor = conn.execute(sql, params)
             rows = cursor.fetchmany(self.max_rows + 1)
             columns = [d[0] for d in cursor.description] if cursor.description else []
         except sqlite3.OperationalError as exc:

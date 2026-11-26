@@ -39,3 +39,6 @@ testpaths = ["tests"]
 [tool.ruff.lint.per-file-ignores]
 # 프롬프트 문장은 줄바꿈 위치가 모델 입력에 그대로 반영되므로 길이 제한에서 제외
 "src/sqlagent/prompts.py" = ["E501"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["sqlagent", "fakes"]
