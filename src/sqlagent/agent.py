@@ -1,6 +1,6 @@
 """검증 기반 Text-to-SQL 에이전트.
 
-    질문 ─▶ [1. SQL 에이전트 루프] ─▶ 최종 SQL ─▶ [2. 답변 생성] ─▶ 답변 + SQL + 결과표 + 주의사항
+    질문 ─▶ [1. SQL 에이전트 루프] ─▶ 최종 SQL ─▶ [2. 답변 생성] ─▶ [3. 수치 근거 검증] ─▶ 응답
               │ LLM이 도구를 골라 호출: 값 확인 / 시험 실행 / 제출 / 거절
               └ 검증기·DB 오류는 이유와 함께 LLM에게 돌려줘 스스로 고치게 한다 (자동 복구)
 
@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from sqlagent.db import QueryError, QueryResult, ReadOnlyDatabase
+from sqlagent.grounding import find_ungrounded_numbers
 from sqlagent.guard import SQLGuard
 from sqlagent.llm import LLMClient, LLMError, Usage
 from sqlagent.prompts import (
@@ -49,6 +50,7 @@ class AgentResult:
     decline_reason: str | None = None
     error: str | None = None
     steps: list[Step] = field(default_factory=list)
+    ungrounded_numbers: list[str] = field(default_factory=list)
     usage: Usage = field(default_factory=Usage)
     latency_s: float = 0.0
 
@@ -112,6 +114,16 @@ class SQLAgent:
                 result.warnings = outcome.warnings
                 result.answer = self._write_answer(question, outcome, result)
                 result.status = "answered"
+                # 답변 속 숫자가 실제 조회 결과에 있는지 확인 (답변 단계의 환각 탐지)
+                result.ungrounded_numbers = find_ungrounded_numbers(
+                    result.answer, outcome.result, context=f"{question}\n{outcome.sql}"
+                )
+                if result.ungrounded_numbers:
+                    result.warnings.append(
+                        f"답변의 수치 {', '.join(result.ungrounded_numbers)}는 조회 결과에서 "
+                        "직접 확인되지 않습니다. 파생 계산이거나 오류일 수 있으니 결과표를 "
+                        "확인하세요."
+                    )
         except LLMError as exc:
             result.error = str(exc)
         result.latency_s = time.perf_counter() - started

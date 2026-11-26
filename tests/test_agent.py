@@ -176,3 +176,16 @@ def test_refusal_and_api_errors_end_in_failed_status(db):
 
     result = SQLAgent(BrokenLLM(), db).ask("질문")
     assert result.status == "failed" and "API 키" in result.error
+
+
+def test_numbers_missing_from_the_result_are_flagged_in_the_answer(db):
+    agent, _ = make_agent(
+        db,
+        [
+            [tool("submit_sql", sql=REVENUE_SQL, assumptions=[])],
+            [text("매출은 380 BRL로 전월 대비 17.5% 늘었습니다.")],
+        ],
+    )
+    result = agent.ask("매출 알려줘")
+    assert result.ungrounded_numbers == ["17.5%"]
+    assert any("17.5%" in w for w in result.warnings)
