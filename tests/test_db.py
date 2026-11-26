@@ -1,3 +1,5 @@
+import time
+
 import pytest
 
 from sqlagent.db import QueryError, QueryTimeout, ReadOnlyDatabase
@@ -49,6 +51,21 @@ def test_long_running_query_is_interrupted(mini_db_path):
     )
     with pytest.raises(QueryTimeout):
         db.execute(infinite)
+
+
+def test_single_huge_function_call_cannot_bypass_the_timeout(mini_db_path):
+    # 함수 한 번이 수 GB 문자열을 만들면 progress handler가 호출되지 않아 시간 제한이 무력해진다.
+    db = ReadOnlyDatabase(mini_db_path, timeout_s=1.0)
+    started = time.monotonic()
+    try:
+        # 값 길이 제한을 넘기면 printf는 NULL을 돌려준다 (SQLite 버전에 따라 오류일 수도 있음).
+        result = db.execute(
+            "SELECT SUM(LENGTH(printf('%*d', 900000000, order_item_id))) FROM order_items"
+        )
+        assert result.rows == [(None,)]
+    except QueryError:
+        pass
+    assert time.monotonic() - started < 3
 
 
 def test_column_types_reflect_real_schema(db):

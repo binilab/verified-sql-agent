@@ -7,7 +7,8 @@ SQL 검증기를 통과한 쿼리라도 DB 계층에서 한 번 더 막는다(�
   2) PRAGMA query_only    — SQLite 엔진이 쓰기 문장을 거부한다.
   3) authorizer 콜백      — SELECT/READ/허용 함수 외 모든 동작(ATTACH, PRAGMA 등)을 거부한다.
   4) progress handler     — 제한 시간을 넘긴 쿼리를 중단한다.
-  5) fetchmany            — 결과 행 수를 제한한다.
+  5) 값 길이 제한          — 함수 한 번으로 거대한 문자열을 만들어 4)를 우회하는 것을 막는다.
+  6) fetchmany            — 결과 행 수를 제한한다.
 """
 
 from __future__ import annotations
@@ -22,6 +23,10 @@ from urllib.parse import quote
 DENIED_FUNCTIONS = frozenset(
     {"load_extension", "readfile", "writefile", "edit", "fts3_tokenizer", "zeroblob", "randomblob"}
 )
+# progress handler는 SQLite 명령 사이에서만 호출되므로, printf('%*d', 900000000, x)처럼
+# C 함수 한 번이 오래 걸리면 시간 제한이 듣지 않는다. 값 하나의 최대 크기를 제한해 막는다.
+MAX_VALUE_BYTES = 1_000_000
+_PROGRESS_INTERVAL = 1_000
 _ALLOWED_ACTIONS = frozenset(
     {sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_FUNCTION, sqlite3.SQLITE_RECURSIVE}
 )
@@ -99,6 +104,7 @@ class ReadOnlyDatabase:
     def _connect(self, guarded: bool = True) -> sqlite3.Connection:
         uri = f"file:{quote(str(self.db_path.resolve()))}?mode=ro"
         conn = sqlite3.connect(uri, uri=True, check_same_thread=False)
+        conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, MAX_VALUE_BYTES)
         conn.execute("PRAGMA query_only = ON")
         if guarded:
             conn.set_authorizer(_authorizer)
@@ -107,8 +113,8 @@ class ReadOnlyDatabase:
     def execute(self, sql: str, params: tuple = ()) -> QueryResult:
         conn = self._connect()
         deadline = time.monotonic() + self.timeout_s
-        # SQLite VM 명령 1만 개마다 호출되며, 0이 아닌 값을 반환하면 쿼리가 중단된다.
-        conn.set_progress_handler(lambda: int(time.monotonic() > deadline), 10_000)
+        # SQLite VM 명령 1천 개마다 호출되며, 0이 아닌 값을 반환하면 쿼리가 중단된다.
+        conn.set_progress_handler(lambda: int(time.monotonic() > deadline), _PROGRESS_INTERVAL)
         started = time.perf_counter()
         try:
             cursor = conn.execute(sql, params)
