@@ -39,7 +39,10 @@ _UNRESOLVED_COLUMN = re.compile(
 
 
 class SQLGuard:
-    def __init__(self, column_types: dict[str, dict[str, str]], catalog: Catalog):
+    def __init__(
+        self, column_types: dict[str, dict[str, str]], catalog: Catalog, *, agg_guard: bool = True
+    ):
+        self.agg_guard = agg_guard
         self.schema = {
             table.lower(): {col.lower(): typ for col, typ in cols.items()}
             for table, cols in column_types.items()
@@ -67,7 +70,7 @@ class SQLGuard:
             return report
 
         qualified = self._qualify(tree, report)
-        if qualified is not None:
+        if qualified is not None and self.agg_guard:
             # 6. 실행은 되지만 숫자가 틀리는 SQL인지 검사 (aggregation.py)
             report.issues.extend(lint(tree, qualified, self.schema, self.catalog))
         return report

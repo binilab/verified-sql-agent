@@ -229,3 +229,19 @@ def test_malformed_tool_arguments_are_tolerated(db):
         ],
     )
     assert agent.ask("주문 수").assumptions == ["단일 문자열"]
+
+
+def test_same_turn_submission_is_not_recovery(mini_db_path):
+    llm = ScriptedLLM(
+        [
+            [tool("run_sql", sql="DELETE FROM orders"), tool("submit_sql", sql="SELECT 1")],
+            [text("1")],
+        ]
+    )
+    result = SQLAgent(llm, ReadOnlyDatabase(mini_db_path)).ask("확인")
+    assert result.status == "answered" and not result.recovered
+
+
+def test_empty_answer_is_failure(mini_db_path):
+    llm = ScriptedLLM([[tool("submit_sql", sql="SELECT 1")], [text("")]])
+    assert SQLAgent(llm, ReadOnlyDatabase(mini_db_path)).ask("확인").status == "failed"

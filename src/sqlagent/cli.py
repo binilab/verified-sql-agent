@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from datetime import datetime
 from pathlib import Path
 
@@ -19,19 +20,24 @@ from sqlagent.config import DB_PATH, PROJECT_ROOT, RAW_DATA_DIR, load_env_file
 def main(argv: list[str] | None = None) -> None:
     load_env_file()
     parser = argparse.ArgumentParser(prog="sqlagent", description="검증 기반 이커머스 SQL 에이전트")
-    parser.add_argument("--db-path", type=Path, default=DB_PATH)
+    parser.add_argument(
+        "--db-path", type=Path, default=Path(os.getenv("SQLAGENT_DB_PATH", DB_PATH))
+    )
     sub = parser.add_subparsers(dest="command", required=True)
 
     sub.add_parser("build-db", help="Olist CSV를 SQLite로 적재")
 
     ask = sub.add_parser("ask", help="자연어 질문에 답변")
     ask.add_argument("question")
+    ask.add_argument("--provider", choices=("anthropic", "openai"))
     ask.add_argument("--model")
     ask.add_argument("--json", action="store_true", help="결과를 JSON으로 출력")
 
     sub.add_parser("check-gold", help="정답 SQL이 실행되고 검증기를 통과하는지 점검")
 
     ev = sub.add_parser("eval", help="골든셋 평가")
+    ev.add_argument("--provider", choices=("anthropic", "openai"))
+    ev.add_argument("--no-agg-guard", action="store_true", help="집계 오류 검사만 비활성화")
     ev.add_argument("--model")
     ev.add_argument("--ids", help="쉼표로 구분한 문항 ID (예: X01,X03)")
     ev.add_argument("--category", help="특정 카테고리만 실행")
@@ -59,7 +65,7 @@ def _cmd_build_db(args) -> None:
 def _cmd_ask(args) -> None:
     from sqlagent.agent import create_agent
 
-    agent = create_agent(model=args.model, db_path=args.db_path)
+    agent = create_agent(provider=args.provider, model=args.model, db_path=args.db_path)
     result = agent.ask(args.question)
     if args.json:
         print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2, default=str))
@@ -116,7 +122,12 @@ def _cmd_eval(args) -> None:
     if not cases:
         raise SystemExit("실행할 평가 문항이 없습니다.")
 
-    agent = create_agent(model=args.model, db_path=args.db_path)
+    agent = create_agent(
+        provider=args.provider,
+        model=args.model,
+        db_path=args.db_path,
+        agg_guard=not args.no_agg_guard,
+    )
     out_dir = args.out or PROJECT_ROOT / "eval" / "runs" / datetime.now().strftime("%Y%m%d-%H%M%S")
     summary = run_eval(agent, cases, agent.db, out_dir, args.workers, model=agent.llm.model)
     print(json.dumps({k: v for k, v in summary.items() if k != "by_category"}, indent=2))

@@ -18,7 +18,7 @@ from sqlagent.config import DB_PATH
 from sqlagent.db import QueryError, QueryResult, ReadOnlyDatabase
 from sqlagent.grounding import find_ungrounded_numbers
 from sqlagent.guard import SQLGuard
-from sqlagent.llm import AnthropicLLM, LLMClient, LLMError, Usage
+from sqlagent.llm import LLMClient, LLMError, LLMResponse, Usage, create_llm
 from sqlagent.prompts import (
     ANSWER_INSTRUCTIONS,
     TOOLS,
@@ -55,6 +55,7 @@ class AgentResult:
     ungrounded_numbers: list[str] = field(default_factory=list)
     usage: Usage = field(default_factory=Usage)
     latency_s: float = 0.0
+    error_feedback_sent: bool = False
 
     @property
     def guard_blocks(self) -> int:
@@ -67,7 +68,7 @@ class AgentResult:
     @property
     def recovered(self) -> bool:
         """한 번 이상 막히거나 실패했지만 결국 답을 낸 경우."""
-        return self.status == "answered" and (self.guard_blocks + self.db_errors) > 0
+        return self.status == "answered" and self.error_feedback_sent
 
     def to_dict(self, max_rows: int = 50) -> dict[str, Any]:
         data = asdict(self)
@@ -105,12 +106,14 @@ class SQLAgent:
         catalog: Catalog | None = None,
         max_steps: int = 8,
         preview_rows: int = 20,
+        *,
+        agg_guard: bool = True,
     ):
         self.llm = llm
         self.db = db
         self.catalog = catalog or Catalog.load()
         self.column_types = db.column_types()
-        self.guard = SQLGuard(self.column_types, self.catalog)
+        self.guard = SQLGuard(self.column_types, self.catalog, agg_guard=agg_guard)
         self.system = build_sql_agent_system(self.catalog, self.column_types)
         self.max_steps = max_steps
         self.preview_rows = preview_rows
@@ -144,20 +147,31 @@ class SQLAgent:
             result.error = str(exc)
         except Exception as exc:  # 서비스 경계: 어떤 오류든 '실패' 결과로 돌려준다
             result.status = "failed"
-            result.error = f"예상치 못한 오류: {type(exc).__name__}: {exc}"
+            result.error = f"예상치 못한 오류: {type(exc).__name__}"
         result.latency_s = time.perf_counter() - started
         return result
 
     # ------------------------------------------------------------------
     # 1단계: 도구 호출 루프
     # ------------------------------------------------------------------
+    def _call(self, result: AgentResult, **kwargs) -> LLMResponse:
+        try:
+            response = self.llm.create(**kwargs)
+        except LLMError:
+            result.usage.add(Usage(calls=1, missing_usage=1))
+            raise
+        result.usage.add(response.usage)
+        return response
+
     def _run_sql_loop(self, question: str, result: AgentResult) -> _Submitted | _Declined | None:
         messages: list[dict] = [{"role": "user", "content": question}]
         nudged = False
 
         for _ in range(self.max_steps):
-            response = self.llm.create(system=self.system, messages=messages, tools=TOOLS)
-            result.usage.add(response.usage)
+            response = self._call(result, system=self.system, messages=messages, tools=TOOLS)
+            if response.stop_reason == "failed":
+                result.error = "모델 응답이 완료되지 않았습니다."
+                return None
             if response.stop_reason == "refusal":
                 result.error = "모델이 요청 처리를 거절했습니다."
                 return None
@@ -197,6 +211,7 @@ class SQLAgent:
                 final = final or terminal
             if final is not None:
                 return final
+            result.error_feedback_sent |= result.guard_blocks + result.db_errors > 0
             messages.append({"role": "user", "content": tool_results})
             nudged = False  # 도구를 다시 쓰기 시작했으면 마무리 안내 기회를 다시 준다
 
@@ -285,18 +300,29 @@ class SQLAgent:
             submitted.assumptions,
             submitted.warnings,
         )
-        response = self.llm.create(
+        response = self._call(
+            result,
             system=ANSWER_INSTRUCTIONS,
             messages=[{"role": "user", "content": prompt}],
             max_tokens=4000,
         )
-        result.usage.add(response.usage)
+        if response.stop_reason in {"refusal", "max_tokens", "failed"}:
+            raise LLMError(f"답변 생성 중단 ({response.stop_reason})")
         text = "".join(
             b.text for b in response.content if getattr(b, "type", None) == "text"
         ).strip()
-        return text or "답변을 생성하지 못했습니다. 아래 조회 결과를 확인하세요."
+        if not text:
+            raise LLMError("모델이 빈 답변을 반환했습니다.")
+        return text
 
 
-def create_agent(model: str | None = None, db_path: Path | None = None) -> SQLAgent:
-    """Claude API와 실제 DB로 에이전트를 만든다. (CLI·데모 화면에서 사용)"""
-    return SQLAgent(AnthropicLLM(model=model), ReadOnlyDatabase(db_path or DB_PATH))
+def create_agent(
+    model: str | None = None,
+    db_path: Path | None = None,
+    *,
+    provider: str | None = None,
+    agg_guard: bool = True,
+) -> SQLAgent:
+    return SQLAgent(
+        create_llm(provider, model), ReadOnlyDatabase(db_path or DB_PATH), agg_guard=agg_guard
+    )

@@ -161,3 +161,23 @@ def test_aggregation_mistakes_are_detected(guard, sql, code, blocks):
 def test_correct_queries_are_not_flagged(guard, sql):
     report = guard.check(sql)
     assert report.issues == [], report.feedback()
+
+
+def test_disable_only_aggregation(mini_db_path):
+    from fakes import ScriptedLLM
+    from sqlagent.agent import SQLAgent
+
+    db = ReadOnlyDatabase(mini_db_path)
+    on = SQLAgent(ScriptedLLM([]), db)
+    off = SQLAgent(ScriptedLLM([]), db, agg_guard=False)
+    assert on.system == off.system
+    assert not on.guard.check(FANOUT_SUM).ok
+    assert off.guard.check(FANOUT_SUM).ok
+    for sql in (
+        "DELETE FROM orders",
+        "SELECT 1; SELECT 2",
+        "SELECT load_extension('x')",
+        "SELECT * FROM missing",
+        "SELECT missing FROM orders",
+    ):
+        assert not off.guard.check(sql).ok
