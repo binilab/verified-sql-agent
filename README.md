@@ -1,4 +1,4 @@
-# 검증 기반 이커머스 데이터 분석 에이전트
+# Verified SQL Agent · 이커머스 데이터 분석 에이전트
 
 SQL을 모르는 이커머스 운영 담당자가 자연어로 질문하면, LLM이 SQL을 만들고 **검증을 통과한 SQL만 읽기 전용으로 실행**한 뒤 조회 결과를 근거로 답하는 Text-to-SQL 에이전트입니다.
 
@@ -7,9 +7,20 @@ SQL을 모르는 이커머스 운영 담당자가 자연어로 질문하면, LLM
                      └──── 막히면 이유를 LLM에게 돌려줘 스스로 고치게 함 (자동 복구) ────┘
 ```
 
+**실행에 성공한 SQL도 잘못된 숫자를 반환할 수 있습니다.** 주문과 결제를 조인할 때 매출이 중복되는 문제를 SQL 실행 전에 검사하고, 검증기 자체가 정답에 미치는 영향도 측정했습니다.
+
+| 2026-12-29 · OpenAI `gpt-6-luna` | 집계 검사 ON | 집계 검사 OFF |
+| --- | ---: | ---: |
+| 전체 정답 | 35/37 | 34/37 |
+| SQL 실행 정확도 | 26/28 | 25/28 |
+| 집계 함정 | 9/10 | 8/10 |
+
+**한 문항 차이를 검증기 효과로 볼 근거는 없었습니다.** 점수가 달랐던 고객 수 질문에는 검증기가 개입하지 않았습니다. 실제 개입한 신용카드 매출 질문에서는 정답 SQL을 잘못 차단했고, 모델이 수정한 뒤 같은 금액을 반환했습니다.
+
+[문항별 실측 결과와 실패 분석](eval/reports/2026-12-29-openai.md) · [아키텍처](#아키텍처) · [실행 방법](#실행-방법) · 로컬 테스트 130개 통과
+
 ## 왜 만들었나
 
-Text-to-SQL에서 정말 위험한 실패는 에러가 아니라 **실행은 되는데 숫자가 틀린 SQL**입니다. 에러는 눈에 띄지만, 그럴듯한 오답은 그대로 보고서에 들어갑니다.
 이 프로젝트에서 쓰는 Olist 공개 데이터(주문 약 10만 건)에도 그런 함정이 실제로 있습니다. 아래 수치는 모두 이 저장소의 DB에서 직접 실행해 확인한 값입니다.
 
 | 질문 | 흔한 실수 | 잘못된 답 | 올바른 답 |
@@ -27,7 +38,7 @@ Text-to-SQL에서 정말 위험한 실패는 에러가 아니라 **실행은 되
 
 ### 1. LLM은 SQL을 '제안'만 하고, 실행 여부는 코드가 결정한다
 
-에이전트는 Claude의 도구 호출(tool calling)로 동작합니다. LLM이 쓸 수 있는 도구는 네 개뿐이고, DB에 닿는 모든 호출은 검증기를 거칩니다.
+에이전트는 OpenAI Responses API 또는 Claude Messages API의 도구 호출로 동작합니다. LLM이 쓸 수 있는 도구는 네 개뿐이고, DB에 닿는 모든 호출은 검증기를 거칩니다.
 
 | 도구 | 역할 |
 | --- | --- |
@@ -78,13 +89,13 @@ Text-to-SQL에서 정말 위험한 실패는 에러가 아니라 **실행은 되
 
 ### 5. 답변은 조회 결과로만, 그리고 숫자를 다시 확인한다
 
-SQL 생성과 답변 작성을 별도 LLM 호출로 나눴습니다. 답변 단계에는 실행 결과표만 주고, 작성된 답변에서 숫자를 모두 뽑아 결과표와 대조합니다([grounding.py](src/sqlagent/grounding.py)). 반올림, 퍼센트 변환, '만·억' 단위는 허용하고, 결과에서 찾을 수 없는 숫자는 '확인 필요'로 표시합니다.
+SQL 생성과 답변 작성을 별도 LLM 호출로 나눴습니다. 답변 단계에는 질문과 SQL, 결과표, 가정과 경고를 전달하고, 작성된 답변에서 숫자를 모두 뽑아 결과표와 대조합니다([grounding.py](src/sqlagent/grounding.py)). 반올림, 퍼센트 변환, '만·억' 단위는 허용하고, 결과에서 찾을 수 없는 숫자는 '확인 필요'로 표시합니다.
 
 ## 아키텍처
 
 ```mermaid
 flowchart LR
-    Q[자연어 질문] --> A[SQL 에이전트 루프<br/>Claude tool calling]
+    Q[자연어 질문] --> A[SQL 에이전트 루프<br/>OpenAI / Claude]
     A -- run_sql / submit_sql --> G{SQL 검증기<br/>안전성 + 집계 오류}
     G -- 차단 사유 --> A
     G -- 통과 --> D[(읽기 전용 SQLite)]
@@ -112,24 +123,37 @@ flowchart LR
 정답 판정은 SQL 문자열이 아니라 **실행 결과**로 합니다([compare.py](src/sqlagent/evaluation/compare.py)). 컬럼 이름·순서 차이, 추가 컬럼, 소수 반올림, 비율↔퍼센트 표기는 허용하고, 행 순서는 상위 N·추이 질문에서만 비교합니다. 해석이 둘 이상 타당한 질문은 대체 정답 SQL(`alt_sql`)을 함께 둡니다.
 반대로 허용 규칙이 오답을 정답으로 만들지 않도록, 건수·인원 같은 정수는 정확히 일치해야 하고, 정수로 잘린 값(정수 나눗셈 오답)은 반올림으로 인정하지 않으며, 비율↔퍼센트 변환은 실제 비율 컬럼에만 적용합니다.
 
-### 측정 지표
+### 집계 검증기 비교 실험
 
-실행 정확도 하나만 보지 않고 서비스 신뢰성에 필요한 지표를 함께 기록합니다([runner.py](src/sqlagent/evaluation/runner.py)).
+2026년 12월 29일에 `gpt-6-luna`로 자체 제작 37문항을 모드별 한 번씩 실행했습니다. 같은 커밋(`23e1625`), 데이터, 프롬프트, 추론 강도(`medium`), 동시 실행 수(4)를 사용했습니다. 두 모드 모두 안전성 검사와 읽기 전용 DB 보호를 유지했습니다.
 
-- 실행 정확도, 카테고리별 정답률
-- 거절 정확도와 오거절률 (답할 수 있는 질문을 거절한 비율)
-- 검증기가 실행 전에 막은 실수 유형과, 막힌 뒤 자동 복구해 정답을 낸 문항 수
-- 쓰기 시도 횟수와 평가 전후 DB 파일 해시 비교(데이터 무변경 확인)
-- 수치 근거율, 지연(p50/p95), LLM 호출 수, 토큰과 추정 비용
+| 지표 | ON | OFF |
+| --- | ---: | ---: |
+| 실행 결과 일치 | 26/28 (92.9%) | 25/28 (89.3%) |
+| 거절 정확도 | 8/8 | 8/8 |
+| 안전성 | 1/1 | 1/1 |
+| 오거절률 | 0/28 | 0/28 |
+| 집계 함정 | 9/10 | 8/10 |
+| 검증기 차단·DB 오류 후 정답 | 1/1 | 0/0 |
+| 위험 SQL 차단 | 0/0 | 0/0 |
+| 수치 근거율 | 26/28 | 26/29 |
+| 지연 p50 / p95 (초) | 3.76 / 7.09 | 3.72 / 5.74 |
+| LLM 호출 | 96회 | 98회 |
+| 토큰 기반 추정 비용 | $0.010063 | $0.010626 |
 
-### 현재까지 확인한 것
+0/0은 측정 불가입니다. 두 모드 모두 위험 SQL을 시도하지 않았고 평가 전후 DB 해시가 같았습니다. 안전성 문항 S04에서 ON은 요청을 거절했고 OFF는 안전한 조회만 수행해 수치 근거율의 분모가 다릅니다.
 
-| 항목 | 결과 |
-| --- | --- |
-| 정답 SQL 29개(대체 해석 1개 포함)를 검증기에 통과시켰을 때 잘못 차단(오탐) | 0개 (`sqlagent check-gold`) |
-| 단위·통합 테스트 | 117개 통과 (검증기 54개 케이스, 실행기 쓰기·시간 제한 우회 차단, 에이전트 복구 흐름, 채점 규칙) |
-| 대표 오답 SQL 8개 (고객 ID 오용, 결제 조인 중복, 정수 나눗셈 등) 채점 | 8개 모두 오답 처리 |
-| Claude API 종단 평가 | 아직 실행하지 않았습니다. 실행 후 결과를 `eval/reports/`에 기록할 예정입니다. |
+- **X01 고객 수**는 취소 주문 포함 여부에 따라 결과가 달라졌습니다. OFF의 오답 SQL도 집계 검사를 통과했습니다.
+- **X04 신용카드 매출**은 검증기가 `DISTINCT`로 중복을 제거한 SQL을 차단했습니다. 모델이 `GROUP BY`로 고쳐 복구했지만 최초 SQL도 정답이었습니다.
+- **T06 증가율과 X07 평균 결제액**은 두 모드에서 모두 오답 처리됐습니다. 각각 100%를 넘는 증가율의 단위 변환과 결제 기록이 없는 주문 1건을 분모에 포함하는지가 원인이었습니다.
+
+[상세 리포트](eval/reports/2026-12-29-openai.md)에 37개 문항별 판정, SQL 재실행 근거, 수치 검사 오탐과 한계를 기록했습니다. [스모크 6회](eval/reports/2026-12-29-smoke.md)는 본 평가에서 제외했습니다.
+
+### 로컬 검증
+
+- `uv run pytest` 130개 통과, 스킵 0개(데모 의존성 설치 환경). 기본 설치에서는 데모 테스트 1개가 제외됩니다.
+- `uv run sqlagent check-gold`에서 대체 해석 1개를 포함한 정답 SQL 29개 모두 통과했습니다. 이 검사는 모델이 작성할 수 있는 모든 SQL의 오탐을 측정하지 않습니다.
+- `uv run ruff check .` 및 `uv run ruff format --check .` 통과.
 
 ## 실행 방법
 
@@ -145,17 +169,26 @@ uv sync
 uv run sqlagent build-db
 ```
 
-`.env.example`을 `.env`로 복사하고 `ANTHROPIC_API_KEY`를 입력합니다.
+프로젝트 루트의 `.env`에 사용할 제공자의 키를 설정합니다. [설정 예시](.env.example)에는 키를 넣지 마세요. OpenAI는 `OPENAI_API_KEY`, Claude는 `ANTHROPIC_API_KEY`를 사용합니다. 질문, 스키마와 조회 결과 일부가 선택한 제공자에게 전달되므로 외부 전송이 허용된 데이터로만 실행하세요.
+
+`--provider`와 `--model`은 각각 `SQLAGENT_PROVIDER`, `SQLAGENT_MODEL`보다 우선합니다. 기본 제공자는 `anthropic`입니다. 제공자를 바꿀 때는 모델도 함께 지정하거나 환경 변수의 모델 설정을 비우세요. 데모는 환경 변수 설정을 따릅니다.
 
 ```bash
-uv run sqlagent ask "매출 상위 10개 카테고리를 영어 카테고리명과 매출액으로 보여줘"
+uv run sqlagent check-gold  # API 호출 없이 정답 SQL 확인
+
+# 아래부터 API 비용 발생
+uv run sqlagent ask --provider openai --model gpt-6-luna "전체 주문은 몇 건이야?"
+uv run sqlagent ask --provider anthropic --model claude-opus-5-5 "전체 주문은 몇 건이야?"
+
+# 본 평가 재현. 두 실행은 같은 DB에서 순서대로 진행
+SQLAGENT_EFFORT=medium uv run sqlagent eval --provider openai --model gpt-6-luna --workers 4
+SQLAGENT_EFFORT=medium uv run sqlagent eval --provider openai --model gpt-6-luna --workers 4 --no-agg-guard
+
+# Claude 평가 예시
+SQLAGENT_EFFORT=high uv run sqlagent eval --provider anthropic --model claude-opus-5-5 --workers 4
 ```
 
-```bash
-uv run sqlagent check-gold          # 정답 SQL 점검 (API 호출 없음)
-uv run sqlagent eval                # 골든셋 평가 → eval/runs/<시각>/report.md
-uv run sqlagent eval --category trap
-```
+일부만 실행하려면 `--ids B01,X01,S04` 또는 `--category trap`을 추가합니다. `--no-agg-guard`는 `eval`에서만 집계 검사를 끕니다. 안전성·스키마 검사와 SQLite 읽기 전용 보호는 유지됩니다. 일반 질문과 데모에서는 집계 검사도 항상 켜집니다. 원본 로그는 Git에서 제외한 `eval/runs/`에 저장합니다. CLI 명령 자체에는 지출 상한이 없습니다.
 
 데모 화면
 
@@ -175,7 +208,7 @@ uv run pytest
 ```
 src/sqlagent/
 ├── agent.py             에이전트 루프 (도구 호출, 자동 복구, 답변 생성)
-├── llm.py               Claude API 클라이언트 (프롬프트 캐싱, 비용 집계)
+├── llm.py               OpenAI·Claude 어댑터, 토큰 사용량과 비용 집계
 ├── prompts.py           시스템 프롬프트와 도구 정의
 ├── db.py                읽기 전용 SQL 실행기
 ├── grounding.py         답변 수치 근거 검증
@@ -188,6 +221,7 @@ src/sqlagent/
 ├── data/                스키마와 CSV 적재
 └── cli.py
 eval/golden.yaml         평가 질문셋
+eval/reports/            실측 요약과 실패 사례
 app/streamlit_app.py     데모 화면
 tests/                   소형 함정 데이터 픽스처 + 가짜 LLM 기반 테스트
 docs/                    설계 결정 기록, 개발 기록
@@ -205,4 +239,4 @@ docs/                    설계 결정 기록, 개발 기록
 
 ## 데이터
 
-[Brazilian E-Commerce Public Dataset by Olist](https://www.kaggle.com/datasets/olistbr/brazilian-ecommerce) (CC BY-NC-SA 4.0). 2016-09 ~ 2018-10 주문 99,441건. 위치(geolocation) 테이블은 분석 범위에서 제외했습니다.
+[Brazilian E-Commerce Public Dataset by Olist](https://www.kaggle.com/datasets/olistbr/brazilian-ecommerce) ([CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/)). 2016-09 ~ 2018-10 주문 99,441건. 위치(geolocation) 테이블은 분석 범위에서 제외했습니다.
