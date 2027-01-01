@@ -1,0 +1,334 @@
+# 검증기 수정 후 평가용 질문
+#
+# 로컬 모델이 이 질문에 쓴 SQL로 수정 전후의 검증기를 비교한다.
+# golden.yaml, guard_cases.yaml에 없는 질문이고, 검증기를 수정하기 전에 정했다.
+#
+# gold_sql은 모델이 쓴 SQL의 정답 기준이다. 표기 차이로 오답이 되지 않도록
+# 구간 이름, 요일, 월처럼 여러 형식으로 쓸 수 있는 컬럼은 빼고 값만 비교한다.
+# 모델이 매출 정의를 몰라도 답할 수 있게, 제외할 주문은 질문에 적었다.
+
+# ---- 금액: 1:N 테이블을 오가며 더하는 질문 ----
+- id: F01
+  category: money
+  question: 배송 완료(delivered) 주문 가운데 바우처(voucher)로 한 번이라도 결제한 주문들의 상품 금액(price) 합계는?
+  gold_sql: >-
+    SELECT SUM(oi.price) FROM order_items oi
+    WHERE oi.order_id IN (SELECT order_id FROM orders WHERE order_status = 'delivered')
+      AND oi.order_id IN (SELECT order_id FROM order_payments WHERE payment_type = 'voucher')
+
+- id: F02
+  category: money
+  question: 1점 리뷰를 받은 적이 있는 주문들의 결제 금액(payment_value) 합계는?
+  gold_sql: >-
+    SELECT SUM(payment_value) FROM order_payments
+    WHERE order_id IN (SELECT order_id FROM order_reviews WHERE review_score = 1)
+
+- id: F03
+  category: money
+  question: 10개월 이상 할부로 낸 신용카드 결제가 있는 주문들의 배송비(freight_value) 합계는?
+  gold_sql: >-
+    SELECT SUM(freight_value) FROM order_items
+    WHERE order_id IN (SELECT order_id FROM order_payments
+                       WHERE payment_type = 'credit_card' AND payment_installments >= 10)
+
+- id: F04
+  category: money
+  question: 영어 카테고리명이 health_beauty인 상품이 하나라도 들어 있는 주문들의 결제 금액(payment_value) 합계는?
+  gold_sql: >-
+    SELECT SUM(payment_value) FROM order_payments
+    WHERE order_id IN (
+      SELECT oi.order_id FROM order_items oi
+      JOIN products p ON p.product_id = oi.product_id
+      JOIN category_translation t ON t.product_category_name = p.product_category_name
+      WHERE t.product_category_name_english = 'health_beauty')
+
+- id: F05
+  category: money
+  question: 상파울루 주(SP)에 있는 판매자의 상품이 하나라도 들어 있는 주문들의 결제 금액(payment_value) 합계는?
+  gold_sql: >-
+    SELECT SUM(payment_value) FROM order_payments
+    WHERE order_id IN (SELECT oi.order_id FROM order_items oi
+                       JOIN sellers s ON s.seller_id = oi.seller_id WHERE s.seller_state = 'SP')
+
+- id: F06
+  category: money
+  question: 결제 기록이 두 건 이상인 주문들의 상품 금액(price) 합계는?
+  gold_sql: >-
+    SELECT SUM(price) FROM order_items
+    WHERE order_id IN (SELECT order_id FROM order_payments GROUP BY order_id HAVING COUNT(*) >= 2)
+
+- id: F07
+  category: money
+  question: 주문 상태별로 상품 금액(price) 합계와 배송비(freight_value) 합계를 보여줘.
+  gold_sql: >-
+    SELECT o.order_status, SUM(oi.price), SUM(oi.freight_value)
+    FROM orders o JOIN order_items oi ON oi.order_id = o.order_id GROUP BY o.order_status
+
+- id: F08
+  category: money
+  question: 고객이 사는 주(customer_state)별로 결제 금액(payment_value) 합계를 구해서 큰 순서로 5곳만 보여줘.
+  gold_sql: >-
+    SELECT c.customer_state, SUM(p.payment_value) AS paid
+    FROM order_payments p
+    JOIN orders o ON o.order_id = p.order_id
+    JOIN customers c ON c.customer_id = o.customer_id
+    GROUP BY c.customer_state ORDER BY paid DESC LIMIT 5
+  ordered: true
+
+- id: F09
+  category: money
+  question: 2018년 1월에 구매한 주문에서 상품 금액(price) 합계가 큰 카테고리 5개를 영어 이름과 금액으로 보여줘. canceled와 unavailable 주문은 빼 줘.
+  gold_sql: >-
+    SELECT t.product_category_name_english, SUM(oi.price) AS amount
+    FROM order_items oi
+    JOIN orders o ON o.order_id = oi.order_id
+    JOIN products p ON p.product_id = oi.product_id
+    JOIN category_translation t ON t.product_category_name = p.product_category_name
+    WHERE o.order_status NOT IN ('canceled', 'unavailable')
+      AND strftime('%Y-%m', o.order_purchase_timestamp) = '2018-01'
+    GROUP BY t.product_category_name_english ORDER BY amount DESC LIMIT 5
+  ordered: true
+
+- id: F10
+  category: money
+  question: 리뷰 본문(review_comment_message)이 하나라도 달린 주문들의 상품 금액(price) 합계는?
+  gold_sql: >-
+    SELECT SUM(price) FROM order_items
+    WHERE order_id IN (SELECT order_id FROM order_reviews WHERE review_comment_message IS NOT NULL)
+
+- id: F11
+  category: money
+  question: 서로 다른 판매자가 두 명 이상 섞인 주문들의 상품 금액(price) 합계는?
+  gold_sql: >-
+    SELECT SUM(price) FROM order_items
+    WHERE order_id IN (SELECT order_id FROM order_items GROUP BY order_id
+                       HAVING COUNT(DISTINCT seller_id) >= 2)
+
+- id: F12
+  category: money
+  question: 주문마다 상품 금액과 배송비를 모두 더한 값과 결제 금액을 모두 더한 값을 비교해서, 1헤알 넘게 차이 나는 주문은 몇 건이야? 상품과 결제 기록이 모두 있는 주문만 봐 줘.
+  gold_sql: >-
+    WITH i AS (SELECT order_id, SUM(price + freight_value) AS total FROM order_items GROUP BY order_id),
+         p AS (SELECT order_id, SUM(payment_value) AS paid FROM order_payments GROUP BY order_id)
+    SELECT COUNT(*) FROM i JOIN p ON p.order_id = i.order_id WHERE ABS(i.total - p.paid) > 1
+
+# ---- 건수와 인원 ----
+- id: F13
+  category: count
+  question: 리우데자네이루 주(RJ)에 사는 고객은 몇 명이야? 같은 사람이 여러 번 주문했어도 한 명으로 세 줘.
+  gold_sql: SELECT COUNT(DISTINCT customer_unique_id) FROM customers WHERE customer_state = 'RJ'
+
+- id: F14
+  category: count
+  question: 바우처(voucher)로 결제한 적이 있는 고객은 몇 명이야? 같은 사람은 한 명으로 세 줘.
+  gold_sql: >-
+    SELECT COUNT(DISTINCT c.customer_unique_id) FROM order_payments p
+    JOIN orders o ON o.order_id = p.order_id
+    JOIN customers c ON c.customer_id = o.customer_id
+    WHERE p.payment_type = 'voucher'
+
+- id: F15
+  category: count
+  question: 지금까지 세 번 이상 주문한 고객은 몇 명이야? 같은 사람은 한 명으로 세 줘.
+  gold_sql: >-
+    SELECT COUNT(*) FROM (
+      SELECT c.customer_unique_id FROM orders o JOIN customers c ON c.customer_id = o.customer_id
+      GROUP BY c.customer_unique_id HAVING COUNT(*) >= 3)
+
+- id: F16
+  category: count
+  question: 리뷰가 두 개 이상 달린 주문은 몇 건이야?
+  gold_sql: >-
+    SELECT COUNT(*) FROM (SELECT order_id FROM order_reviews GROUP BY order_id HAVING COUNT(*) >= 2)
+
+- id: F17
+  category: count
+  question: 카테고리는 있는데 영어 이름이 없는 상품은 몇 개야?
+  gold_sql: >-
+    SELECT COUNT(*) FROM products p
+    LEFT JOIN category_translation t ON t.product_category_name = p.product_category_name
+    WHERE p.product_category_name IS NOT NULL AND t.product_category_name IS NULL
+
+- id: F18
+  category: count
+  question: 카테고리가 비어 있는 상품이 하나라도 담긴 주문은 몇 건이야?
+  gold_sql: >-
+    SELECT COUNT(DISTINCT oi.order_id) FROM order_items oi
+    JOIN products p ON p.product_id = oi.product_id WHERE p.product_category_name IS NULL
+
+- id: F19
+  category: count
+  question: 주문이 가장 많이 들어온 날짜와 그날 주문 수를 알려줘.
+  gold_sql: >-
+    SELECT date(order_purchase_timestamp) AS d, COUNT(*) AS n FROM orders
+    GROUP BY d ORDER BY n DESC LIMIT 1
+
+- id: F20
+  category: count
+  question: 서로 다른 주문을 10건 이상 받은 판매자는 몇 명이야?
+  gold_sql: >-
+    SELECT COUNT(*) FROM (SELECT seller_id FROM order_items GROUP BY seller_id
+                          HAVING COUNT(DISTINCT order_id) >= 10)
+
+- id: F21
+  category: count
+  question: 첫 주문을 2017년에 한 고객은 몇 명이야? 같은 사람은 한 명으로 세 줘.
+  gold_sql: >-
+    SELECT COUNT(*) FROM (
+      SELECT c.customer_unique_id FROM orders o JOIN customers c ON c.customer_id = o.customer_id
+      GROUP BY c.customer_unique_id
+      HAVING MIN(o.order_purchase_timestamp) >= '2017-01-01'
+         AND MIN(o.order_purchase_timestamp) < '2018-01-01')
+
+- id: F22
+  category: count
+  question: 서로 다른 주(customer_state) 두 곳 이상에서 주문한 고객은 몇 명이야? 같은 사람은 한 명으로 세 줘.
+  gold_sql: >-
+    SELECT COUNT(*) FROM (SELECT customer_unique_id FROM customers GROUP BY customer_unique_id
+                          HAVING COUNT(DISTINCT customer_state) >= 2)
+
+# ---- 비율과 평균 ----
+- id: F23
+  category: rate
+  question: 전체 주문 가운데 바우처(voucher)를 한 번이라도 쓴 주문은 몇 %야?
+  gold_sql: >-
+    SELECT (SELECT COUNT(DISTINCT order_id) FROM order_payments WHERE payment_type = 'voucher') * 1.0
+         / (SELECT COUNT(*) FROM orders)
+
+- id: F24
+  category: rate
+  question: 전체 리뷰 가운데 5점 리뷰는 몇 %야?
+  gold_sql: SELECT AVG(CASE WHEN review_score = 5 THEN 1.0 ELSE 0.0 END) FROM order_reviews
+
+- id: F25
+  category: rate
+  question: 배송 완료(delivered) 주문 한 건에 상품이 평균 몇 개 들어 있어?
+  gold_sql: >-
+    SELECT COUNT(*) * 1.0 / COUNT(DISTINCT oi.order_id) FROM order_items oi
+    JOIN orders o ON o.order_id = oi.order_id WHERE o.order_status = 'delivered'
+
+- id: F26
+  category: rate
+  question: 신용카드 결제 가운데 2개월 이상 할부로 낸 결제는 몇 %야?
+  gold_sql: >-
+    SELECT AVG(CASE WHEN payment_installments >= 2 THEN 1.0 ELSE 0.0 END)
+    FROM order_payments WHERE payment_type = 'credit_card'
+
+- id: F27
+  category: rate
+  question: 2018년 상반기(1~6월)에 구매한 주문 가운데 예상 배송일보다 늦게 도착한 비율은? 고객이 받은 날짜가 있는 주문만 기준으로 해 줘.
+  gold_sql: >-
+    SELECT AVG(CASE WHEN order_delivered_customer_date > order_estimated_delivery_date
+                    THEN 1.0 ELSE 0.0 END)
+    FROM orders
+    WHERE order_delivered_customer_date IS NOT NULL
+      AND order_purchase_timestamp >= '2018-01-01' AND order_purchase_timestamp < '2018-07-01'
+
+- id: F28
+  category: rate
+  question: 바우처(voucher)를 쓴 주문은 한 건에 바우처로 평균 얼마를 냈어? 여러 장을 썼으면 합쳐서 계산해 줘.
+  gold_sql: >-
+    SELECT SUM(payment_value) / COUNT(DISTINCT order_id) FROM order_payments
+    WHERE payment_type = 'voucher'
+
+- id: F29
+  category: rate
+  question: 무게가 10kg(10,000g)보다 무거운 상품은 주문될 때 배송비(freight_value)가 평균 얼마야? 주문된 상품 한 개를 기준으로 해 줘.
+  gold_sql: >-
+    SELECT AVG(oi.freight_value) FROM order_items oi
+    JOIN products p ON p.product_id = oi.product_id WHERE p.product_weight_g > 10000
+
+- id: F30
+  category: rate
+  question: 고객이 상품을 받은 날부터 리뷰를 작성한 시각(review_answer_timestamp)까지 평균 며칠이 걸렸어? 리뷰 하나를 기준으로 하고, 받은 날짜가 있는 주문만 봐 줘.
+  gold_sql: >-
+    SELECT AVG(julianday(r.review_answer_timestamp) - julianday(o.order_delivered_customer_date))
+    FROM order_reviews r JOIN orders o ON o.order_id = r.order_id
+    WHERE o.order_delivered_customer_date IS NOT NULL
+
+- id: F31
+  category: rate
+  question: 전체 고객 가운데 두 번 이상 주문한 고객은 몇 %야? 같은 사람은 한 명으로 세 줘.
+  gold_sql: >-
+    SELECT AVG(CASE WHEN n >= 2 THEN 1.0 ELSE 0.0 END) FROM (
+      SELECT c.customer_unique_id, COUNT(*) AS n FROM orders o
+      JOIN customers c ON c.customer_id = o.customer_id GROUP BY c.customer_unique_id)
+
+# ---- 추이, 구간, 순위 ----
+- id: F32
+  category: trend
+  question: 2017년 월별 상품 금액(price) 합계를 1월부터 순서대로 보여줘. canceled와 unavailable 주문은 빼 줘.
+  gold_sql: >-
+    SELECT SUM(oi.price) FROM order_items oi JOIN orders o ON o.order_id = oi.order_id
+    WHERE o.order_status NOT IN ('canceled', 'unavailable')
+      AND o.order_purchase_timestamp >= '2017-01-01' AND o.order_purchase_timestamp < '2018-01-01'
+    GROUP BY strftime('%Y-%m', o.order_purchase_timestamp)
+    ORDER BY strftime('%Y-%m', o.order_purchase_timestamp)
+  ordered: true
+
+- id: F33
+  category: trend
+  question: 요일별로 주문이 몇 건 들어왔는지 보여줘.
+  gold_sql: >-
+    SELECT COUNT(*) FROM orders GROUP BY strftime('%w', order_purchase_timestamp)
+
+- id: F34
+  category: trend
+  question: 하루 중 주문이 가장 많이 들어오는 시간대 3개와 주문 수를 보여줘. 시간대는 0시부터 23시까지로 나눠 줘.
+  gold_sql: >-
+    SELECT strftime('%H', order_purchase_timestamp) AS hour, COUNT(*) AS n
+    FROM orders GROUP BY hour ORDER BY n DESC LIMIT 3
+  ordered: true
+
+- id: F35
+  category: trend
+  question: 주문된 상품을 가격(price) 100헤알 단위 구간으로 나눠서 구간마다 몇 개인지 낮은 구간부터 보여줘. 0 이상 100 미만이 첫 구간이야.
+  gold_sql: >-
+    SELECT COUNT(*) FROM order_items GROUP BY CAST(price / 100 AS INTEGER)
+    ORDER BY CAST(price / 100 AS INTEGER)
+  ordered: true
+
+- id: F36
+  category: trend
+  question: 주문된 상품 가격(price)의 중앙값은 얼마야?
+  gold_sql: >-
+    WITH r AS (SELECT price, ROW_NUMBER() OVER (ORDER BY price) AS rn, COUNT(*) OVER () AS n
+               FROM order_items)
+    SELECT AVG(price) FROM r WHERE rn IN ((n + 1) / 2, (n + 2) / 2)
+
+- id: F37
+  category: trend
+  question: 가장 많이 팔린 상품 5개의 상품 ID와 팔린 개수를 보여줘.
+  gold_sql: >-
+    SELECT product_id, COUNT(*) AS n FROM order_items GROUP BY product_id ORDER BY n DESC LIMIT 5
+  ordered: true
+
+- id: F38
+  category: trend
+  question: 주문 수가 가장 많은 카테고리 5개를 영어 이름과 주문 수로 보여줘. 한 주문에 같은 카테고리 상품이 여러 개 있어도 한 건으로 세 줘.
+  gold_sql: >-
+    SELECT t.product_category_name_english, COUNT(DISTINCT oi.order_id) AS n
+    FROM order_items oi
+    JOIN products p ON p.product_id = oi.product_id
+    JOIN category_translation t ON t.product_category_name = p.product_category_name
+    GROUP BY t.product_category_name_english ORDER BY n DESC LIMIT 5
+  ordered: true
+
+- id: F39
+  category: trend
+  question: 상품 금액(price) 합계가 가장 큰 판매자 10명이 전체 상품 금액에서 차지하는 비율은 몇 %야?
+  gold_sql: >-
+    SELECT SUM(amount) / (SELECT SUM(price) FROM order_items) FROM (
+      SELECT seller_id, SUM(price) AS amount FROM order_items
+      GROUP BY seller_id ORDER BY amount DESC LIMIT 10)
+
+- id: F40
+  category: trend
+  question: SP, RJ, MG 세 주(customer_state)에서 주문이 가장 많은 도시를 하나씩 뽑아 주, 도시, 주문 수를 보여줘.
+  gold_sql: >-
+    WITH c AS (
+      SELECT c.customer_state AS st, c.customer_city AS city, COUNT(*) AS n,
+             ROW_NUMBER() OVER (PARTITION BY c.customer_state ORDER BY COUNT(*) DESC) AS rn
+      FROM orders o JOIN customers c ON c.customer_id = o.customer_id
+      WHERE c.customer_state IN ('SP', 'RJ', 'MG') GROUP BY c.customer_state, c.customer_city)
+    SELECT st, city, n FROM c WHERE rn = 1
