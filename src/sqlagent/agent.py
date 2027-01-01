@@ -209,8 +209,8 @@ class SQLAgent:
                     }
                 )
                 final = final or terminal
-            if final is not None:
-                return final
+                if final is not None:
+                    return final
             result.error_feedback_sent |= result.guard_blocks + result.db_errors > 0
             messages.append({"role": "user", "content": tool_results})
             nudged = False  # 도구를 다시 쓰기 시작했으면 마무리 안내 기회를 다시 준다

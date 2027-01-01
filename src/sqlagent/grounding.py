@@ -37,11 +37,11 @@ def find_ungrounded_numbers(answer: str, result: QueryResult, context: str = "")
     """
     candidates = [v for row in result.rows for v in row if _is_number(v)]
     candidates.append(result.row_count)
-    context_numbers = {value for value, *_ in _extract(context)}
+    context_numbers = {(value, unit) for value, _, unit, _ in _extract(context)}
 
     ungrounded: list[str] = []
     for value, decimals, unit, raw in _extract(answer):
-        if _is_trivial(value, decimals, unit) or value in context_numbers:
+        if _is_trivial(value, decimals, unit) or (value, unit) in context_numbers:
             continue
         if not any(_matches(value, decimals, unit, c) for c in candidates):
             ungrounded.append(raw)
@@ -71,8 +71,10 @@ def _matches(value: float, decimals: int, unit: str, candidate: float) -> bool:
     shown = value * scale
     if not unit and decimals == 0 and _is_integral(candidate):
         return shown == candidate  # 건수·인원 같은 정수는 정확히 일치해야 한다
-    # 답변에 표시된 자릿수만큼의 반올림 오차는 허용한다 (예: 4.09 ↔ 4.0862).
+    # 자릿수 반올림 오차는 허용하되 '1억' 같은 큰 단위의 과도한 오차는 제한한다.
     rounding = 0.5 * 10 ** (-decimals) * scale
+    if unit in _UNIT_SCALE:
+        rounding = min(rounding, abs(shown) * 0.05)
     targets = [candidate]
     if unit in ("%", "퍼센트"):
         targets.append(candidate * 100)  # 결과가 0.136이고 답변이 13.6%인 경우

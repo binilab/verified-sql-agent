@@ -19,7 +19,7 @@ SQL을 모르는 이커머스 운영 담당자가 자연어로 질문하면, LLM
 
 이후 검증기만 따로 평가해 오탐을 수정했습니다. 로컬 모델 두 개가 새 질문에 쓴 SQL로 확인했을 때 **오답 69개 중 19개를 차단했고, 정답 47개는 하나도 차단하지 않았습니다.** 차단하지 못한 오답은 대부분 검증기에 규칙이 없는 실수입니다([검증기 단독 평가](#검증기-단독-평가)).
 
-[문항별 실측 결과와 실패 분석](eval/reports/2026-12-29-openai.md) · [데모 화면](#데모-화면) · [아키텍처](#아키텍처) · [실행 방법](#실행-방법) · 로컬 테스트 245개 통과 · [원격 CI 244개 통과, 1개 스킵](https://github.com/binilab/verified-sql-agent/actions/workflows/ci.yml)
+[문항별 실측 결과와 실패 분석](eval/reports/2026-12-29-openai.md) · [데모 화면](#데모-화면) · [아키텍처](#아키텍처) · [실행 방법](#실행-방법) · 로컬 테스트 253개 통과 · [원격 CI 252개 통과, 1개 스킵](https://github.com/binilab/verified-sql-agent/actions/workflows/ci.yml)
 
 ## 왜 만들었나
 
@@ -190,7 +190,7 @@ flowchart LR
 
 ### 로컬 검증
 
-- `uv run pytest` 245개 통과, 스킵 0개(데모 의존성 설치 환경). 기본 설치에서는 데모 테스트 1개가 제외됩니다.
+- `uv run pytest` 253개 통과, 스킵 0개(데모 의존성 설치 환경). 기본 설치에서는 데모 테스트 1개가 제외됩니다.
 - `uv run sqlagent check-gold`에서 대체 해석 1개를 포함한 정답 SQL 29개 모두 통과했습니다. 이 검사는 모델이 작성할 수 있는 모든 SQL의 오탐을 측정하지 않습니다.
 - `uv run ruff check .` 및 `uv run ruff format --check .` 통과.
 

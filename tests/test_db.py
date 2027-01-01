@@ -34,6 +34,7 @@ def test_result_is_truncated_at_max_rows(db):
         "PRAGMA query_only = OFF",
         "SELECT load_extension('evil')",
         "SELECT randomblob(1000000000)",
+        "SELECT * FROM sqlite_master",
     ],
 )
 def test_db_layer_blocks_anything_but_reads(db, mini_db_path, sql):
@@ -81,3 +82,19 @@ def test_markdown_rendering(db):
     assert "| order_id | price |" in text
     assert "| o2 | 200 |" in text
     assert "1행 더 있음" in text
+
+
+def test_markdown_escapes_and_truncates_large_cells(db):
+    res = db.execute("SELECT 'a|b\nc' AS txt, printf('%*d', 1000, 1) AS big")
+    rendered = res.to_markdown()
+    assert "a\\|b c" in rendered
+    assert len(rendered) < 1000
+
+
+def test_to_records_keeps_duplicate_columns(db):
+    res = db.execute(
+        "SELECT o.order_id, oi.order_id FROM orders o "
+        "JOIN order_items oi ON o.order_id = oi.order_id LIMIT 1"
+    )
+    records = res.to_records()
+    assert list(records[0].keys()) == ["order_id", "order_id_2"]

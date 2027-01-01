@@ -202,6 +202,33 @@ def test_fanout_rule_protects_against_a_real_wrong_answer(guard, mini_db_path):
             True,
         ),
         ("SELECT AVG(payment_installments / 12) FROM order_payments", "INTEGER_DIVISION", True),
+        # GROUP BY 컬럼을 SELECT에서 빼면 출력 컬럼만으로 유일 키가 없어 조인 시 행이 복제된다.
+        (
+            "WITH pay AS (SELECT order_id, SUM(payment_value) AS paid "
+            "FROM order_payments GROUP BY order_id, payment_type) "
+            "SELECT SUM(oi.price) FROM order_items oi JOIN pay ON pay.order_id = oi.order_id",
+            "FANOUT_AGGREGATION",
+            True,
+        ),
+        # UNION ALL은 중복 행이 남을 수 있으므로 조인 후 합산하면 차단해야 한다.
+        (
+            "WITH pay AS ("
+            "SELECT order_id FROM order_payments WHERE payment_type = 'credit_card' "
+            "UNION ALL "
+            "SELECT order_id FROM order_payments WHERE payment_type = 'voucher') "
+            "SELECT SUM(oi.price) FROM order_items oi JOIN pay ON pay.order_id = oi.order_id",
+            "FANOUT_AGGREGATION",
+            True,
+        ),
+        # FILTER가 붙은 윈도 함수는 1행 집계가 아니므로 조인 시 행이 복제된다.
+        (
+            "WITH pay AS ("
+            "SELECT order_id, COUNT(*) FILTER (WHERE payment_type = 'voucher') OVER () AS n "
+            "FROM order_payments) "
+            "SELECT SUM(oi.price) FROM order_items oi JOIN pay ON pay.order_id = oi.order_id",
+            "FANOUT_AGGREGATION",
+            True,
+        ),
         ("SELECT SUM(price) FROM order_items", "REVENUE_WITHOUT_STATUS", False),
         ("SELECT order_id FROM orders LIMIT 5", "LIMIT_WITHOUT_ORDER", False),
         (

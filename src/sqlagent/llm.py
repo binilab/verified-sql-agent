@@ -204,7 +204,7 @@ def _openai_usage(response) -> Usage:
     ttl = getattr(details, "cache_write_tokens_details", None)
     plain = u.input_tokens - read - write
     # https://developers.openai.com/api/docs/pricing (Standard, GPT-6 Luna)
-    extra = getattr(ttl, "ttl_12h_tokens", 0) * 0.125
+    extra = (getattr(ttl, "ttl_12h_tokens", 0) or 0) * 0.125
     if u.input_tokens > 272_000:
         extra = 2 * extra + plain * 0.10 + read * 0.01 + write * 0.125 + u.output_tokens * 0.25
     return Usage(

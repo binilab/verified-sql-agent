@@ -21,6 +21,7 @@ import sqlglot
 from sqlglot import exp
 from sqlglot.errors import OptimizeError, ParseError
 from sqlglot.optimizer.qualify import qualify
+from sqlglot.optimizer.scope import build_scope
 
 from sqlagent.db import DENIED_FUNCTIONS
 from sqlagent.guard.aggregation import lint
@@ -115,20 +116,32 @@ class SQLGuard:
 
     # ---- 5-1. 테이블 존재 여부 ----
     def _check_tables(self, tree: exp.Expression, report: GuardReport) -> None:
+        root = build_scope(tree)
+        if root is not None:
+            for scope in root.traverse():
+                visible_ctes = {name.lower() for name in scope.cte_sources}
+                for table in scope.tables:
+                    self._check_table_node(table, visible_ctes, report)
+            return
         cte_names = {cte.alias_or_name.lower() for cte in tree.find_all(exp.CTE)}
         for table in tree.find_all(exp.Table):
-            if isinstance(table.this, exp.Func):
-                # pragma_table_info() 같은 테이블 함수로 메타데이터나 파일에 접근하는 것을 막는다.
-                func_name = table.this.name or table.this.sql_name()
-                report.issues.append(
-                    _error("FORBIDDEN_FUNCTION", f"테이블 함수 {func_name}()는 사용할 수 없습니다.")
-                )
-                continue
-            name = table.name.lower()
-            if name in self.schema or name in cte_names:
-                continue
-            hint = _suggest(name, list(self.schema))
-            report.issues.append(_error("UNKNOWN_TABLE", f"'{name}' 테이블이 없습니다.{hint}"))
+            self._check_table_node(table, cte_names, report)
+
+    def _check_table_node(
+        self, table: exp.Table, visible_ctes: set[str], report: GuardReport
+    ) -> None:
+        if isinstance(table.this, exp.Func):
+            # pragma_table_info() 같은 테이블 함수로 메타데이터나 파일에 접근하는 것을 막는다.
+            func_name = table.this.name or table.this.sql_name()
+            report.issues.append(
+                _error("FORBIDDEN_FUNCTION", f"테이블 함수 {func_name}()는 사용할 수 없습니다.")
+            )
+            return
+        name = table.name.lower()
+        if name in self.schema or (name in visible_ctes and not name.startswith("sqlite_")):
+            return
+        hint = _suggest(name, list(self.schema))
+        report.issues.append(_error("UNKNOWN_TABLE", f"'{name}' 테이블이 없습니다.{hint}"))
 
     # ---- 5-2. 컬럼 존재 여부 ----
     def _qualify(self, tree: exp.Expression, report: GuardReport) -> exp.Expression | None:

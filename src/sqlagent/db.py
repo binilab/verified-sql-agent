@@ -26,6 +26,8 @@ DENIED_FUNCTIONS = frozenset(
 # progress handler는 SQLite 명령 사이에서만 호출되므로, printf('%*d', 900000000, x)처럼
 # C 함수 한 번이 오래 걸리면 시간 제한이 듣지 않는다. 값 하나의 최대 크기를 제한해 막는다.
 MAX_VALUE_BYTES = 1_000_000
+MAX_CELL_CHARS = 500
+MAX_MARKDOWN_CHARS = 30_000
 _PROGRESS_INTERVAL = 1_000
 _ALLOWED_ACTIONS = frozenset(
     {sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_FUNCTION, sqlite3.SQLITE_RECURSIVE}
@@ -52,12 +54,18 @@ class QueryResult:
         return len(self.rows)
 
     def to_records(self) -> list[dict]:
-        return [dict(zip(self.columns, row, strict=True)) for row in self.rows]
+        seen: dict[str, int] = {}
+        unique_cols: list[str] = []
+        for col in self.columns:
+            count = seen.get(col, 0) + 1
+            seen[col] = count
+            unique_cols.append(col if count == 1 else f"{col}_{count}")
+        return [dict(zip(unique_cols, row, strict=True)) for row in self.rows]
 
     def to_markdown(self, max_rows: int = 20) -> str:
         if not self.columns:
             return "(결과 없음)"
-        header = "| " + " | ".join(self.columns) + " |"
+        header = "| " + " | ".join(_format_cell(c) for c in self.columns) + " |"
         divider = "| " + " | ".join("---" for _ in self.columns) + " |"
         body = [
             "| " + " | ".join(_format_cell(v) for v in row) + " |" for row in self.rows[:max_rows]
@@ -72,7 +80,10 @@ class QueryResult:
             notes.append("행 수 제한으로 잘림")
         if notes:
             lines.append(f"... ({', '.join(notes)})")
-        return "\n".join(lines)
+        rendered = "\n".join(lines)
+        if len(rendered) > MAX_MARKDOWN_CHARS:
+            return rendered[:MAX_MARKDOWN_CHARS] + "\n... (출력 길이 제한으로 잘림)"
+        return rendered
 
 
 def _format_cell(value) -> str:
@@ -80,11 +91,16 @@ def _format_cell(value) -> str:
         return "NULL"
     if isinstance(value, float):
         return f"{value:,.4f}".rstrip("0").rstrip(".")
-    return str(value)
+    text = str(value).replace("\r", " ").replace("\n", " ").replace("|", "\\|")
+    if len(text) > MAX_CELL_CHARS:
+        return text[:MAX_CELL_CHARS] + "..."
+    return text
 
 
 def _authorizer(action: int, arg1, arg2, _db_name, _source) -> int:
     if action not in _ALLOWED_ACTIONS:
+        return sqlite3.SQLITE_DENY
+    if action == sqlite3.SQLITE_READ and (arg1 or "").lower().startswith("sqlite_"):
         return sqlite3.SQLITE_DENY
     if action == sqlite3.SQLITE_FUNCTION and (arg2 or "").lower() in DENIED_FUNCTIONS:
         return sqlite3.SQLITE_DENY

@@ -103,14 +103,15 @@ def judge(sql: str, case: EvalCase, db: ReadOnlyDatabase) -> tuple[str, str]:
     return "정답" if same else "오답", reason
 
 
-def load_collected(path: Path) -> list[dict]:
+def load_collected(path: Path, *, truncate_incomplete: bool = False) -> list[dict]:
     if not path.exists():
         return []
     text = path.read_text(encoding="utf-8")
     if text and not text.endswith("\n"):
-        # 기록 도중에 멈춘 마지막 줄은 지우고 그 질문부터 다시 실행한다.
+        # 기록 도중에 멈춘 마지막 줄은 수집을 이어갈 때만 정리한다.
         text = text[: text.rfind("\n") + 1]
-        path.write_text(text, encoding="utf-8")
+        if truncate_incomplete:
+            path.write_text(text, encoding="utf-8")
     return [json.loads(line) for line in text.split("\n") if line]
 
 
@@ -123,7 +124,7 @@ def collect(
     ask: Callable[[str, str, str], str] = ask_ollama,
 ) -> list[dict]:
     """모델·프롬프트·질문마다 SQL을 하나씩 받아 기록한다. 중간에 멈추면 이어서 실행할 수 있다."""
-    rows = load_collected(out)
+    rows = load_collected(out, truncate_incomplete=True)
     done = {(row["model"], row["prompt"], row["id"]) for row in rows}
     # 같은 프롬프트를 연달아 보내야 Ollama의 프롬프트 캐시를 쓸 수 있다.
     todo = [

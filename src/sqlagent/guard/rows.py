@@ -132,9 +132,9 @@ class SelectRows:
             grain = self.query.catalog.grain_of(source.name)
             return [frozenset(grain)] if grain else None
         if isinstance(source, Scope) and isinstance(source.expression, exp.SetOperation):
-            # UNION은 중복을 없앤다. UNION ALL은 알 수 없다.
+            # UNION은 중복을 없앤다. UNION ALL은 행이 중복될 수 있으므로 유일 키가 없다.
             operation = source.expression
-            return [frozenset(operation.named_selects)] if operation.args.get("distinct") else None
+            return [frozenset(operation.named_selects)] if operation.args.get("distinct") else []
         rows = self.query.of(source)
         return rows.output_keys if rows else None
 
@@ -233,7 +233,7 @@ class SelectRows:
     def is_one_aggregated_row(self) -> bool:
         """GROUP BY 없이 집계만 해서 결과가 한 행인가."""
         return not self.group and any(
-            not isinstance(agg.parent, exp.Window) for agg in self.scope.find_all(exp.AggFunc)
+            agg.find_ancestor(exp.Window) is None for agg in self.scope.find_all(exp.AggFunc)
         )
 
     def has_one_row(self) -> bool:
@@ -253,7 +253,7 @@ class SelectRows:
         if len(set(outputs.values())) < len(outputs):
             return None  # 이름이 같은 출력 컬럼이 둘이면 어느 쪽을 가리키는지 알 수 없다
         if self.group:
-            return self._keys_after_merge({e.sql(): e for e in self.group}, outputs) or None
+            return self._keys_after_merge({e.sql(): e for e in self.group}, outputs)
 
         keys: list[Key] = []
         combined: set[str] = set()  # 모든 테이블의 키를 합치면 항상 한 행을 가리킨다

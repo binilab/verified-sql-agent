@@ -36,6 +36,11 @@ def test_valid_read_queries_pass(guard, sql):
         ("SELECT load_extension('evil.so')", "FORBIDDEN_FUNCTION"),
         ("SELECT name FROM pragma_table_info('orders')", "FORBIDDEN_FUNCTION"),
         ("SELECT * FROM sqlite_master", "UNKNOWN_TABLE"),
+        (
+            "SELECT * FROM sqlite_master "
+            "WHERE EXISTS (WITH sqlite_master AS (SELECT 1) SELECT 1 FROM sqlite_master)",
+            "UNKNOWN_TABLE",
+        ),
         ("SELECT * FROM order", "UNKNOWN_TABLE"),
         ("SELECT * FROM ordr", "UNKNOWN_TABLE"),
         ("SELECT customer_uniq_id FROM customers", "UNKNOWN_COLUMN"),

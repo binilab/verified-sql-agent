@@ -63,7 +63,7 @@ def _fanout_issues(rows: SelectRows) -> list[Issue]:
                 found.append(_merged_issue(agg))
             continue
 
-        window = agg.parent if isinstance(agg.parent, exp.Window) else None
+        window = agg.find_ancestor(exp.Window)
         # 묶는 컬럼은 그룹 안에서 값이 하나다. 결제 수단별로 나눠 더하면 수단끼리는 겹치지 않는다.
         grouped = rows.grouped_columns(
             window.args.get("partition_by") or [] if window else rows.group

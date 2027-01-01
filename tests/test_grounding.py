@@ -62,3 +62,11 @@ def test_counts_must_match_exactly_but_money_may_be_rounded():
     revenue = make_result([(13494400.74,)], columns=("revenue",))
     assert find_ungrounded_numbers("매출은 13,494,401 BRL입니다.", revenue) == []
     assert find_ungrounded_numbers("매출은 약 1,349만 BRL입니다.", revenue) == []
+
+
+def test_large_unit_and_context_unit_cannot_hide_hallucinations():
+    revenue = make_result([(51_000_000.0,)], columns=("revenue",))
+    assert find_ungrounded_numbers("매출은 1억 BRL입니다.", revenue) == ["1억"]
+    assert find_ungrounded_numbers("매출은 50억 BRL입니다.", revenue, context="LIMIT 50") == [
+        "50억"
+    ]
