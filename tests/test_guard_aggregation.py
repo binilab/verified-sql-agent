@@ -115,8 +115,101 @@ def test_fanout_rule_protects_against_a_real_wrong_answer(guard, mini_db_path):
             "INTEGER_DIVISION",
             True,
         ),
+        # 조인은 CTE 안에서 하고 합계는 밖에서 내도 같은 오답이다.
+        (
+            "WITH joined AS (SELECT oi.order_id, oi.price, p.payment_type FROM order_items oi "
+            "JOIN order_payments p ON p.order_id = oi.order_id), "
+            "card AS (SELECT order_id, price FROM joined WHERE payment_type = 'credit_card') "
+            "SELECT SUM(price) FROM card",
+            "FANOUT_AGGREGATION",
+            True,
+        ),
+        # 두 컬럼을 DISTINCT해도 한 컬럼으로만 조인하면 결제 수단 수만큼 복제된다.
+        (
+            "SELECT SUM(oi.price) FROM order_items oi "
+            "JOIN (SELECT DISTINCT order_id, payment_type FROM order_payments) p "
+            "ON p.order_id = oi.order_id",
+            "FANOUT_AGGREGATION",
+            True,
+        ),
+        # RANK()는 같은 순위가 여러 행일 수 있다.
+        (
+            "WITH p AS (SELECT order_id, RANK() OVER (PARTITION BY order_id ORDER BY payment_type) "
+            "AS rk FROM order_payments) SELECT SUM(oi.price) FROM order_items oi "
+            "JOIN p ON p.order_id = oi.order_id AND p.rk = 1",
+            "FANOUT_AGGREGATION",
+            True,
+        ),
+        # 본문이 NULL인 리뷰는 짝이 있는 행이라, 주문이 리뷰 수만큼 복제된다.
+        (
+            "SELECT COUNT(o.order_id) FROM orders o LEFT JOIN order_reviews r "
+            "ON r.order_id = o.order_id WHERE r.review_comment_message IS NULL",
+            "FANOUT_AGGREGATION",
+            False,
+        ),
+        # DISTINCT로 중복을 지우면 가격이 같은 다른 상품까지 빠진다.
+        (
+            "SELECT SUM(DISTINCT oi.price) FROM order_items oi "
+            "JOIN order_payments p ON p.order_id = oi.order_id",
+            "DISTINCT_MERGES_ROWS",
+            True,
+        ),
+        (
+            "SELECT SUM(price) FROM (SELECT DISTINCT oi.order_id, oi.product_id, oi.price "
+            "FROM order_items oi JOIN order_payments p ON p.order_id = oi.order_id)",
+            "DISTINCT_MERGES_ROWS",
+            True,
+        ),
+        (
+            "SELECT COUNT(*) FROM (SELECT DISTINCT customer_id FROM orders)",
+            "CUSTOMER_ID_COUNT",
+            True,
+        ),
+        # CTE 컬럼, 서브쿼리, NULLIF, ELSE 없는 CASE, 윈도 합계도 정수로 계산된다.
+        (
+            "WITH s AS (SELECT COUNT(*) AS n, SUM(order_status = 'canceled') AS c FROM orders) "
+            "SELECT c / n FROM s",
+            "INTEGER_DIVISION",
+            True,
+        ),
+        (
+            "SELECT (SELECT COUNT(*) FROM orders WHERE order_status = 'canceled') "
+            "/ (SELECT COUNT(*) FROM orders)",
+            "INTEGER_DIVISION",
+            True,
+        ),
+        (
+            "SELECT SUM(CASE WHEN order_status = 'canceled' THEN 1 END) / NULLIF(COUNT(*), 0) "
+            "FROM orders",
+            "INTEGER_DIVISION",
+            True,
+        ),
+        (
+            "SELECT payment_type, COUNT(*) * 100 / SUM(COUNT(*)) OVER () FROM order_payments "
+            "GROUP BY payment_type",
+            "INTEGER_DIVISION",
+            True,
+        ),
+        (
+            "SELECT COUNT(*) FILTER (WHERE order_status = 'canceled') / COUNT(*) FROM orders",
+            "INTEGER_DIVISION",
+            True,
+        ),
+        # 상수로 나눠도 집계한 값이면 평균을 내려는 것이다.
+        (
+            "WITH t AS (SELECT COUNT(*) AS n FROM orders) SELECT n / 30 FROM t",
+            "INTEGER_DIVISION",
+            True,
+        ),
+        ("SELECT AVG(payment_installments / 12) FROM order_payments", "INTEGER_DIVISION", True),
         ("SELECT SUM(price) FROM order_items", "REVENUE_WITHOUT_STATUS", False),
         ("SELECT order_id FROM orders LIMIT 5", "LIMIT_WITHOUT_ORDER", False),
+        (
+            "SELECT * FROM (SELECT seller_id, COUNT(*) AS n FROM order_items "
+            "GROUP BY seller_id LIMIT 5) ORDER BY n DESC",
+            "LIMIT_WITHOUT_ORDER",
+            False,
+        ),
     ],
 )
 def test_aggregation_mistakes_are_detected(guard, sql, code, blocks):
@@ -153,6 +246,62 @@ def test_aggregation_mistakes_are_detected(guard, sql, code, blocks):
         # 집계 결과 1행짜리 서브쿼리와의 CROSS JOIN은 행을 늘리지 않는다.
         "SELECT oi.order_id, oi.price - a.avg_price AS diff FROM order_items oi "
         "CROSS JOIN (SELECT AVG(price) AS avg_price FROM order_items) a ORDER BY diff DESC",
+        # 중복을 먼저 없앤 결과를 조인하면 행이 복제되지 않는다.
+        "WITH card AS (SELECT DISTINCT order_id FROM order_payments "
+        "WHERE payment_type = 'credit_card') SELECT SUM(oi.price) FROM card "
+        "JOIN order_items oi ON oi.order_id = card.order_id "
+        f"JOIN orders o ON o.order_id = card.order_id WHERE {DELIVERED}",
+        "WITH p AS (SELECT order_id, ROW_NUMBER() OVER (PARTITION BY order_id "
+        "ORDER BY payment_sequential) AS rn FROM order_payments) "
+        "SELECT SUM(oi.price) FROM order_items oi JOIN p ON p.order_id = oi.order_id AND p.rn = 1 "
+        f"JOIN orders o ON o.order_id = oi.order_id WHERE {DELIVERED}",
+        # 결제 수단별로 나눠 더하므로, 한 그룹 안에서는 주문이 한 번씩만 나온다.
+        "SELECT p.payment_type, SUM(oi.price) FROM order_items oi "
+        "JOIN (SELECT DISTINCT order_id, payment_type FROM order_payments) p "
+        "ON p.order_id = oi.order_id JOIN orders o ON o.order_id = oi.order_id "
+        f"WHERE {DELIVERED} GROUP BY p.payment_type",
+        # 주문 상태는 주문마다 하나라, 함께 묶어도 주문 단위로 유일하다.
+        "WITH t AS (SELECT o.order_id, o.order_status, COUNT(*) AS n FROM orders o "
+        "JOIN order_items oi ON oi.order_id = o.order_id GROUP BY o.order_id, o.order_status) "
+        "SELECT SUM(p.paid) FROM t JOIN (SELECT order_id, SUM(payment_value) AS paid "
+        "FROM order_payments GROUP BY order_id) p ON p.order_id = t.order_id",
+        # 결제 키의 두 컬럼을 서로 다른 테이블과 조인해도 한 행으로 정해진다.
+        "SELECT SUM(oi.price) FROM order_items oi JOIN orders o ON o.order_id = oi.order_id "
+        "JOIN (SELECT order_id, MAX(payment_sequential) AS s FROM order_payments "
+        "GROUP BY order_id) m ON m.order_id = o.order_id JOIN order_payments p "
+        f"ON p.order_id = o.order_id AND p.payment_sequential = m.s WHERE {DELIVERED}",
+        "SELECT SUM(oi.price) FROM order_items oi JOIN orders o ON o.order_id = oi.order_id "
+        "JOIN order_payments p ON p.order_id = o.order_id WHERE p.payment_sequential = "
+        "(SELECT MAX(q.payment_sequential) FROM order_payments q WHERE q.order_id = p.order_id) "
+        f"AND {DELIVERED}",
+        # 기간만 적어 둔 CTE는 1행이라, 조건 없이 조인해도 행을 늘리지 않는다.
+        "WITH period AS (SELECT '2018-01-01' AS start, '2018-02-01' AS stop) "
+        "SELECT SUM(oi.price) FROM order_items oi JOIN orders o ON o.order_id = oi.order_id "
+        "CROSS JOIN period WHERE o.order_purchase_timestamp >= period.start "
+        f"AND o.order_purchase_timestamp < period.stop AND {DELIVERED}",
+        # 괄호로 묶은 조인
+        "SELECT SUM(oi.price) FROM (order_items oi JOIN orders o ON o.order_id = oi.order_id) "
+        f"WHERE {DELIVERED}",
+        # 상품 순번까지 남기고 DISTINCT하면 복제된 행만 지워진다.
+        "WITH a AS (SELECT DISTINCT oi.order_id, oi.order_item_id, oi.price FROM order_items oi "
+        "JOIN order_payments p ON p.order_id = oi.order_id "
+        f"JOIN orders o ON o.order_id = oi.order_id WHERE {DELIVERED}) SELECT SUM(price) FROM a",
+        "SELECT COUNT(o.order_id) FROM orders o LEFT JOIN order_reviews r "
+        "ON r.order_id = o.order_id WHERE r.review_id IS NULL",
+        # 구간이나 순서를 구하는 정수 나눗셈
+        "SELECT (CAST(strftime('%m', order_purchase_timestamp) AS INTEGER) + 2) / 3 AS quarter, "
+        "COUNT(*) FROM orders GROUP BY quarter",
+        "WITH r AS (SELECT payment_value, ROW_NUMBER() OVER (ORDER BY payment_value) AS rn, "
+        "COUNT(*) OVER () AS n FROM order_payments) "
+        "SELECT AVG(payment_value) FROM r WHERE rn IN ((n + 1) / 2, (n + 2) / 2)",
+        "SELECT payment_value FROM order_payments ORDER BY payment_value "
+        "LIMIT 1 OFFSET (SELECT (COUNT(*) - 1) / 2 FROM order_payments)",
+        # 결과가 한 행이거나 있는지만 보는 LIMIT은 정렬이 필요 없다.
+        "SELECT COUNT(*) FROM orders LIMIT 1",
+        "SELECT (SELECT t.product_category_name_english FROM category_translation t "
+        "WHERE t.product_category_name = p.product_category_name LIMIT 1) FROM products p",
+        "SELECT COUNT(*) FROM orders o WHERE EXISTS "
+        "(SELECT 1 FROM order_reviews r WHERE r.order_id = o.order_id LIMIT 1)",
         "SELECT AVG(x.n) FROM "
         "(SELECT order_id, COUNT(*) AS n FROM order_items GROUP BY order_id) x "
         "JOIN orders o ON o.order_id = x.order_id",
@@ -161,6 +310,21 @@ def test_aggregation_mistakes_are_detected(guard, sql, code, blocks):
 def test_correct_queries_are_not_flagged(guard, sql):
     report = guard.check(sql)
     assert report.issues == [], report.feedback()
+
+
+def test_repeated_rows_are_followed_through_many_ctes(guard):
+    """단계마다 컬럼을 다시 분석하면 단계 수에 따라 시간이 몇 배씩 늘어난다."""
+    columns = "order_id, order_item_id, product_id, seller_id, price, freight_value"
+    steps = ", ".join(f"t{n} AS (SELECT {columns} FROM t{n - 1})" for n in range(1, 13))
+    report = guard.check(
+        "WITH t0 AS (SELECT oi.* FROM order_items oi "
+        f"JOIN order_payments p ON p.order_id = oi.order_id), {steps} SELECT SUM(price) FROM t12"
+    )
+    assert "FANOUT_AGGREGATION" in report.codes()
+
+
+def test_unusual_sql_does_not_crash_the_guard(guard):
+    guard.check("SELECT (SELECT COUNT(*) FROM orders) / (SELECT FROM orders)")
 
 
 def test_disable_only_aggregation(mini_db_path):

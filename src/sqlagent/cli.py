@@ -3,6 +3,8 @@
 sqlagent build-db                  Olist CSV → SQLite 적재
 sqlagent ask "질문"                 자연어 질문에 답변
 sqlagent check-gold                정답 SQL 점검 (API 호출 없음)
+sqlagent check-guard               집계 검증기의 탐지율·오탐률 측정 (API 호출 없음)
+sqlagent collect-sql               로컬 모델(Ollama)로 새 질문의 SQL 수집
 sqlagent eval [--ids ...]          골든셋 평가 실행
 """
 
@@ -35,6 +37,14 @@ def main(argv: list[str] | None = None) -> None:
 
     sub.add_parser("check-gold", help="정답 SQL이 실행되고 검증기를 통과하는지 점검")
 
+    cg = sub.add_parser("check-guard", help="틀린 SQL 탐지율과 맞는 SQL 오탐률 측정")
+    cg.add_argument("--out", type=Path, help="유형별·문항별 표를 저장할 마크다운 파일")
+    cg.add_argument("--collected", type=Path, help="collect-sql로 수집한 SQL로 평가")
+
+    cs = sub.add_parser("collect-sql", help="로컬 모델(Ollama)로 새 질문의 SQL 수집")
+    cs.add_argument("--models", nargs="+", default=["qwen2.5:3b", "gemma4:12b"])
+    cs.add_argument("--out", type=Path, required=True, help="수집한 SQL을 저장할 JSONL 파일")
+
     ev = sub.add_parser("eval", help="골든셋 평가")
     ev.add_argument("--provider", choices=("anthropic", "openai"))
     ev.add_argument("--no-agg-guard", action="store_true", help="집계 오류 검사만 비활성화")
@@ -49,6 +59,8 @@ def main(argv: list[str] | None = None) -> None:
         "build-db": _cmd_build_db,
         "ask": _cmd_ask,
         "check-gold": _cmd_check_gold,
+        "check-guard": _cmd_check_guard,
+        "collect-sql": _cmd_collect_sql,
         "eval": _cmd_eval,
     }[args.command](args)
 
@@ -106,6 +118,67 @@ def _cmd_check_gold(args) -> None:
         print(f"{row['id']:<5} {status}{issues}")
     blocked = [r["id"] for r in rows if r["blocked"]]
     print(f"\n정답 SQL {len(rows)}개 중 검증기 오탐 {len(blocked)}개 {blocked or ''}")
+
+
+def _cmd_check_guard(args) -> None:
+    from sqlagent.db import ReadOnlyDatabase
+    from sqlagent.evaluation.fresh_sql import check_collected, load_collected
+    from sqlagent.evaluation.guard_eval import (
+        find_label_errors,
+        load_guard_questions,
+        render_guard_tables,
+        run_guard,
+        summarize_guard,
+    )
+    from sqlagent.guard import SQLGuard
+    from sqlagent.semantic import Catalog
+
+    db = ReadOnlyDatabase(args.db_path)
+    guard = SQLGuard(db.column_types(), Catalog.load())
+    if args.collected:
+        counts = check_collected(load_collected(args.collected), guard)
+        outcomes = dict.fromkeys(("정답", "오답", "실행 실패"), ("차단", "경고", "통과"))
+        for group, names in {**outcomes, "규칙이 있는 실수": ("탐지", "누락")}.items():
+            total = sum(counts[group, name] for name in names)
+            print(f"{group} {total}개: " + ", ".join(f"{n} {counts[group, n]}" for n in names))
+        return
+
+    questions = load_guard_questions()
+    errors = find_label_errors(questions, db)
+    if errors:
+        raise SystemExit("맞고 틀림 표시가 실행 결과와 다릅니다.\n" + "\n".join(errors))
+
+    checks = run_guard(questions, guard)
+    summary = summarize_guard(checks)
+    for label, n in (
+        ("틀린 SQL 탐지", summary["wrong"]),
+        ("  규칙이 있는 실수만", summary["wrong_with_rule"]),
+        ("맞는 SQL 오탐", summary["correct"]),
+    ):
+        hit = n["blocked"] + n["warned"]
+        print(
+            f"{label}: {hit}/{n['total']} ({hit / n['total']:.1%})"
+            f" = 차단 {n['blocked']} + 경고 {n['warned']}"
+        )
+    for check in checks:
+        if check.case.correct and check.outcome != "통과":
+            print(f"  오탐 {check.case.id} {check.outcome} {', '.join(check.codes)}")
+    if args.out:
+        args.out.write_text(render_guard_tables(checks), encoding="utf-8")
+        print(f"저장: {args.out}")
+
+
+def _cmd_collect_sql(args) -> None:
+    from sqlagent.db import ReadOnlyDatabase
+    from sqlagent.evaluation.dataset import load_cases
+    from sqlagent.evaluation.fresh_sql import FRESH_QUESTIONS_PATH, build_prompts, collect
+    from sqlagent.semantic import Catalog
+
+    db = ReadOnlyDatabase(args.db_path, timeout_s=10)
+    prompts = build_prompts(Catalog.load(), db.column_types())
+    rows = collect(load_cases(FRESH_QUESTIONS_PATH), db, prompts, args.models, args.out)
+    for result in ("정답", "오답", "실행 실패", "SQL 없음"):
+        print(f"{result}: {sum(row['result'] == result for row in rows)}개")
 
 
 def _cmd_eval(args) -> None:
