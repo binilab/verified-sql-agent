@@ -72,7 +72,7 @@ class SQLGuard:
         qualified = self._qualify(tree, report)
         if qualified is not None and self.agg_guard:
             # 6. 실행은 되지만 숫자가 틀리는 SQL인지 검사 (aggregation.py)
-            report.issues.extend(lint(tree, qualified, self.schema, self.catalog))
+            report.issues.extend(lint(qualified, self.schema, self.catalog))
         return report
 
     # ---- 1~2. 문법과 문장 수 ----

@@ -26,7 +26,7 @@ GUARD_CASES_PATH = PROJECT_ROOT / "eval" / "guard_cases.yaml"
 # 실수 유형별 검증 규칙. 비어 있으면 검증기에 아직 규칙이 없는 유형이다.
 # 틀린 SQL이 다른 규칙에 걸리면 엉뚱한 이유로 잡은 것이라 탐지로 세지 않는다.
 RULES_BY_MISTAKE: dict[str, frozenset[str]] = {
-    "중복 집계": frozenset({"FANOUT_AGGREGATION"}),
+    "중복 집계": frozenset({"FANOUT_AGGREGATION", "DISTINCT_MERGES_ROWS"}),
     "고객 ID": frozenset({"CUSTOMER_ID_COUNT", "CUSTOMER_ID_GROUPING"}),
     "정수 나눗셈": frozenset({"INTEGER_DIVISION"}),
     "주문 상태 누락": frozenset({"REVENUE_WITHOUT_STATUS"}),

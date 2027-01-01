@@ -4,225 +4,111 @@
 Text-to-SQL에서 가장 위험한 실패는 에러가 아니라 그럴듯한 오답이기 때문이다.
 
   FANOUT_AGGREGATION       1:N 조인으로 행이 복제된 상태에서 SUM/AVG/COUNT
+  DISTINCT_MERGES_ROWS     중복을 없애려다 값이 같은 다른 행까지 합친 합계 (SUM(DISTINCT 가격) 등)
   CUSTOMER_ID_COUNT        주문 단위 ID(customer_id)로 고객 수 집계
   CUSTOMER_ID_GROUPING     customer_id로 '고객별' 그룹핑 (사실상 주문별)
   INTEGER_DIVISION         SQLite 정수 나눗셈으로 비율이 0이 되는 문제
   REVENUE_WITHOUT_STATUS   취소·불가 주문을 걸러내지 않은 금액 합계
   LIMIT_WITHOUT_ORDER      정렬 없는 LIMIT (상위 N개가 매번 달라질 수 있음)
+
+행이 복제되는지, 서브쿼리 결과가 무엇으로 유일한지는 rows.py가 판단한다.
 """
 
 from __future__ import annotations
 
-from collections import deque
-from dataclasses import dataclass, field
-
 from sqlglot import exp
-from sqlglot.optimizer.scope import Scope, traverse_scope
 
 from sqlagent.guard.report import Issue, Severity
+from sqlagent.guard.rows import QueryRows, Repeat, SelectRows
 from sqlagent.semantic import Catalog
 
 # 카탈로그의 매출(GMV) 정의 = SUM(price), 취소·불가 제외.
 # 결제액(payment_value)은 주문 상태와 무관한 별도 지표라 검사하지 않는다.
 REVENUE_COLUMNS = frozenset({"price"})
 _INTEGER_TYPES = frozenset({"INTEGER", "INT", "BIGINT", "SMALLINT", "TINYINT"})
-# 어떤 컬럼 조합으로도 유일하지 않은 파생 테이블을 표시하는 값
-_NEVER_UNIQUE = frozenset({"<not-unique>"})
+# 안쪽 값이 정수면 결과도 정수인 식
+_KEEPS_TYPE = (
+    exp.Paren, exp.Window, exp.Sum, exp.Min, exp.Max, exp.Abs, exp.Neg,
+)  # fmt: skip
+Schema = dict[str, dict[str, str]]
 
 
-def lint(
-    original: exp.Expression,
-    qualified: exp.Expression,
-    schema: dict[str, dict[str, str]],
-    catalog: Catalog,
-) -> list[Issue]:
+def lint(qualified: exp.Expression, schema: Schema, catalog: Catalog) -> list[Issue]:
+    query = QueryRows(qualified, catalog)
     issues: list[Issue] = []
-    for scope in traverse_scope(qualified):
-        if isinstance(scope.expression, exp.Select):
-            issues += _FanoutChecker(scope, catalog).issues()
-            issues += _customer_id_issues(scope)
+    for rows in query.selects():
+        issues += _fanout_issues(rows)
+        issues += _customer_id_issues(rows)
+        issues += _integer_division_issues(rows, schema)
     issues += _revenue_status_issues(qualified)
-    issues += _integer_division_issues(original, schema)
-    issues += _limit_without_order_issues(original)
+    issues += _limit_without_order_issues(query)
     return list(dict.fromkeys(issues))  # 순서를 유지한 채 중복 제거
 
 
 # ---------------------------------------------------------------------------
 # 1. 중복 집계 (fan-out)
 # ---------------------------------------------------------------------------
-@dataclass
-class _JoinGraph:
-    # (별칭A, 별칭B) → (A쪽 조인 컬럼, B쪽 조인 컬럼)
-    edges: dict[tuple[str, str], tuple[set[str], set[str]]] = field(default_factory=dict)
-    # 별칭 → 상수와 '=' 비교된 컬럼 (예: payment_sequential = 1 이면 결제 1건으로 고정됨)
-    fixed: dict[str, set[str]] = field(default_factory=dict)
+def _fanout_issues(rows: SelectRows) -> list[Issue]:
+    """집계하는 값이 속한 행이 조인으로 복제되는지 본다."""
+    found: list[Issue] = []
+    for agg in rows.scope.find_all(exp.Sum, exp.Avg, exp.Count):
+        arg = agg.this
+        if arg is None or isinstance(arg, exp.Star):
+            continue  # COUNT(*)는 의도가 '행 수'일 수 있다
+        # 조건(CASE WHEN ..., 비교식)에만 쓰인 컬럼은 '더해지는 값'이 아니므로 제외한다.
+        columns = [c for c in _measured_columns(arg) if rows.owns(c)]
+        if isinstance(arg, exp.Distinct):
+            # COUNT(DISTINCT ...)는 중복에 안전하지만, 합계와 평균은 값이 같은 다른 행이 빠진다.
+            if columns and not isinstance(agg, exp.Count):
+                found.append(_merged_issue(agg))
+            continue
 
-    def add_edge(self, a: str, col_a: str, b: str, col_b: str) -> None:
-        if (b, a) in self.edges:
-            a, col_a, b, col_b = b, col_b, a, col_a
-        cols_a, cols_b = self.edges.setdefault((a, b), (set(), set()))
-        cols_a.add(col_a)
-        cols_b.add(col_b)
-
-    def neighbors(self, alias: str):
-        for (a, b), (cols_a, cols_b) in self.edges.items():
-            if a == alias:
-                yield b, cols_b
-            elif b == alias:
-                yield a, cols_a
-
-
-class _FanoutChecker:
-    """한 SELECT 범위 안에서 집계 대상 테이블의 행이 조인으로 복제되는지 판단한다.
-
-    판단 기준: 집계 컬럼이 속한 테이블에서 조인을 따라가다가
-    '조인 컬럼만으로는 한 행이 특정되지 않는 테이블'(grain 불충족)을 만나면,
-    원래 테이블의 한 행이 여러 번 나타난다 → SUM/AVG/COUNT가 부풀려진다.
-    """
-
-    def __init__(self, scope: Scope, catalog: Catalog):
-        self.scope = scope
-        self.catalog = catalog
-        # scope.sources에는 FROM에 없는 앞선 CTE까지 포함되므로, 실제로 FROM/JOIN에 쓴 것만 본다.
-        self.sources = {alias: src for alias, (_node, src) in scope.selected_sources.items()}
-        self.graph = self._build_graph()
-
-    def issues(self) -> list[Issue]:
-        if len(self.sources) < 2:
-            return []
-        found: list[Issue] = []
-        for agg in self.scope.find_all(exp.Sum, exp.Avg, exp.Count):
-            arg = agg.this
-            if isinstance(arg, exp.Star | exp.Distinct) or arg is None:
-                continue  # COUNT(*)는 의도가 '행 수'일 수 있고, DISTINCT는 중복에 안전하다
-            # 조건(CASE WHEN ..., 비교식)에만 쓰인 컬럼은 '더해지는 값'이 아니므로 제외한다.
-            aliases = sorted({c.table for c in _measured_columns(arg) if c.table in self.sources})
-            blockers = {alias: self._find_multiplier(alias) for alias in aliases}
-            # 계산식(price * weight 등)에 쓰인 테이블 중 하나라도 복제되지 않으면,
-            # 조인된 각 행이 그 테이블의 한 행에 정확히 대응하므로 중복이 아니다.
-            if aliases and all(blockers.values()):
-                found.append(self._issue(agg, aliases[0], blockers[aliases[0]]))
-        return found
-
-    def _build_graph(self) -> _JoinGraph:
-        graph = _JoinGraph()
-        select = self.scope.expression
-        conditions = [join.args.get("on") for join in select.args.get("joins") or []]
-        where = select.args.get("where")
-        conditions.append(where.this if where else None)
-
-        for condition in conditions:
-            for eq in _conjuncts(condition):
-                if not isinstance(eq, exp.EQ):
-                    continue
-                left, right = eq.left, eq.right
-                if self._is_source_column(left) and self._is_source_column(right):
-                    if left.table != right.table:
-                        graph.add_edge(left.table, left.name, right.table, right.name)
-                elif self._is_source_column(left) and isinstance(right, exp.Literal):
-                    graph.fixed.setdefault(left.table, set()).add(left.name)
-                elif self._is_source_column(right) and isinstance(left, exp.Literal):
-                    graph.fixed.setdefault(right.table, set()).add(right.name)
-        return graph
-
-    def _is_source_column(self, node: exp.Expression) -> bool:
-        return isinstance(node, exp.Column) and node.table in self.sources
-
-    def _is_unique(self, alias: str, join_columns: set[str]) -> bool:
-        keys = self._unique_keys(alias)
-        if keys is None:
-            return True  # 판단할 수 없으면 오탐을 피하려고 '유일'로 간주
-        return keys <= join_columns | self.graph.fixed.get(alias, set())
-
-    def _unique_keys(self, alias: str) -> frozenset[str] | None:
-        source = self.sources[alias]
-        if isinstance(source, exp.Table):
-            grain = self.catalog.grain_of(source.name)
-            return frozenset(grain) if grain else None
-        if isinstance(source, Scope):
-            return _derived_unique_keys(source, self.catalog)
-        return None
-
-    def _find_multiplier(self, start: str) -> str | None:
-        """start 테이블의 행을 복제시키는 테이블 별칭을 찾는다. 없으면 None."""
-        visited = {start}
-        queue = deque([start])
-        while queue:
-            current = queue.popleft()
-            for other, other_cols in self.graph.neighbors(current):
-                if other in visited:
-                    continue
-                if not self._is_unique(other, other_cols):
-                    return other
-                visited.add(other)
-                queue.append(other)
-        # 조인 조건 없이 붙은 테이블(CROSS JOIN)은 1행짜리가 아니면 모든 행을 복제한다.
-        for alias in self.sources:
-            if alias not in visited and not self._is_unique(alias, set()):
-                return alias
-        return None
-
-    def _issue(self, agg: exp.Expression, alias: str, blocker: str) -> Issue:
-        func = agg.key.upper()
-        source_name = self._display_name(alias)
-        blocker_name = self._display_name(blocker)
-        message = (
-            f"{agg.sql(dialect='sqlite')} — '{blocker_name}' 조인 때문에 '{source_name}'의 행이 "
-            f"여러 번 반복되어 값이 부풀려집니다. '{blocker_name}'을(를) 조인 키 단위로 먼저 "
-            "집계한 CTE를 만든 뒤 조인하세요."
+        window = agg.parent if isinstance(agg.parent, exp.Window) else None
+        # 묶는 컬럼은 그룹 안에서 값이 하나다. 결제 수단별로 나눠 더하면 수단끼리는 겹치지 않는다.
+        grouped = rows.grouped_columns(
+            window.args.get("partition_by") or [] if window else rows.group
         )
-        if func == "COUNT":
-            message += " (건수를 세려는 것이면 COUNT(DISTINCT ...)를 쓰세요.)"
-        # 거래 기록(fact)의 측정값을 복제된 채 SUM하면 확실한 오답이라 차단한다.
-        # AVG·COUNT, 그리고 상품 무게처럼 속성(dimension)을 판매 행마다 더하는 것은
-        # 의도일 수 있어 경고로 둔다.
-        source = self.sources[alias]
-        is_dimension = isinstance(source, exp.Table) and self.catalog.is_dimension(source.name)
-        severity = Severity.ERROR if func == "SUM" and not is_dimension else Severity.WARNING
-        return Issue("FANOUT_AGGREGATION", severity, message)
-
-    def _display_name(self, alias: str) -> str:
-        source = self.sources[alias]
-        return source.name if isinstance(source, exp.Table) else f"{alias}(서브쿼리)"
+        repeats = [rows.repeat_of(column, grouped) for column in columns]
+        # 계산식(price * weight 등)에 쓰인 값 중 하나라도 복제되지 않으면,
+        # 조인된 각 행이 그 테이블의 한 행에 정확히 대응하므로 중복이 아니다.
+        if repeats and all(repeats):
+            found.append(_fanout_issue(agg, repeats[0]))
+        elif (
+            columns and not isinstance(agg, exp.Count) and all(_is_merged(rows, c) for c in columns)
+        ):
+            found.append(_merged_issue(agg))
+    return found
 
 
-def _derived_unique_keys(child: Scope, catalog: Catalog) -> frozenset[str] | None:
-    """CTE·서브쿼리 결과가 어떤 출력 컬럼 기준으로 유일한지 추론한다."""
-    select = child.expression
-    if not isinstance(select, exp.Select):
-        return None
+def _fanout_issue(agg: exp.Expression, repeat: Repeat) -> Issue:
+    func = agg.key.upper()
+    message = (
+        f"{agg.sql(dialect='sqlite')} — '{repeat.blocker}' 조인 때문에 '{repeat.origin}'의 행이 "
+        f"여러 번 반복되어 값이 부풀려집니다. '{repeat.blocker}'을(를) 조인 키 단위로 먼저 "
+        "집계한 CTE를 만든 뒤 조인하세요."
+    )
+    if func == "COUNT":
+        message += " (건수를 세려는 것이면 COUNT(DISTINCT ...)를 쓰세요.)"
+    # 거래 기록(fact)의 측정값을 복제된 채 SUM하면 확실한 오답이라 차단한다.
+    # AVG·COUNT, 그리고 상품 무게처럼 속성(dimension)을 판매 행마다 더하는 것은
+    # 의도일 수 있어 경고로 둔다.
+    blocks = func == "SUM" and not repeat.is_dimension
+    return Issue("FANOUT_AGGREGATION", Severity.ERROR if blocks else Severity.WARNING, message)
 
-    outputs: dict[tuple[str, str], str] = {}
-    for projection in select.expressions:
-        inner = projection.this if isinstance(projection, exp.Alias) else projection
-        if isinstance(inner, exp.Column):
-            outputs[(inner.table, inner.name)] = projection.alias_or_name
 
-    group = select.args.get("group")
-    if group:
-        keys = set()
-        for expression in group.expressions:
-            if (
-                not isinstance(expression, exp.Column)
-                or (expression.table, expression.name) not in outputs
-            ):
-                return None
-            keys.add(outputs[(expression.table, expression.name)])
-        return frozenset(keys)
+def _is_merged(rows: SelectRows, column: exp.Column) -> bool:
+    inner = rows.query.of(rows.sources[column.table])
+    return inner is not None and inner.merges_rows_of(column.name) is not None
 
-    if any(select.find_all(exp.AggFunc)) and not select.args.get("joins"):
-        return frozenset()  # GROUP BY 없는 집계 → 결과 1행 → 무엇과 조인해도 복제되지 않음
 
-    selected = {alias: src for alias, (_node, src) in child.selected_sources.items()}
-    if len(selected) == 1 and not select.args.get("joins"):
-        ((alias, source),) = selected.items()
-        if isinstance(source, exp.Table):
-            grain = catalog.grain_of(source.name)
-            if grain and all((alias, g) in outputs for g in grain):
-                return frozenset(outputs[(alias, g)] for g in grain)
-            if grain:
-                return _NEVER_UNIQUE  # grain 컬럼을 일부 버렸으므로 행이 중복될 수 있다
-    return None
+def _merged_issue(agg: exp.Expression) -> Issue:
+    return Issue(
+        "DISTINCT_MERGES_ROWS",
+        Severity.ERROR if isinstance(agg, exp.Sum) else Severity.WARNING,
+        f"{agg.sql(dialect='sqlite')} — DISTINCT나 GROUP BY로 중복을 없애면서 값이 같은 "
+        "다른 행까지 하나로 합쳐집니다. 가격이 같은 상품이 두 개면 하나만 더해집니다. "
+        "중복을 만드는 테이블을 조인하기 전에 조인 키 단위로 줄이세요.",
+    )
 
 
 def _measured_columns(arg: exp.Expression):
@@ -243,27 +129,18 @@ def _measured_columns(arg: exp.Expression):
             yield column
 
 
-def _conjuncts(node: exp.Expression | None):
-    if node is None:
-        return
-    if isinstance(node, exp.Paren):
-        yield from _conjuncts(node.this)
-    elif isinstance(node, exp.And):
-        yield from _conjuncts(node.left)
-        yield from _conjuncts(node.right)
-    else:
-        yield node
-
-
 # ---------------------------------------------------------------------------
 # 2. 고객 수를 주문 단위 ID로 세는 실수
 # ---------------------------------------------------------------------------
-def _customer_id_issues(scope: Scope) -> list[Issue]:
+def _customer_id_issues(rows: SelectRows) -> list[Issue]:
     issues = []
-    for count in scope.find_all(exp.Count):
-        if isinstance(count.this, exp.Distinct) and any(
-            c.name == "customer_id" for c in count.this.find_all(exp.Column)
-        ):
+    for count in rows.scope.find_all(exp.Count):
+        counted = count.this
+        if isinstance(counted, exp.Distinct):
+            uses_order_id = any(c.name == "customer_id" for c in counted.find_all(exp.Column))
+        else:
+            uses_order_id = _lists_distinct_customer_ids(rows)
+        if uses_order_id:
             issues.append(
                 Issue(
                     "CUSTOMER_ID_COUNT",
@@ -272,10 +149,7 @@ def _customer_id_issues(scope: Scope) -> list[Issue]:
                     "고객 수는 customers.customer_unique_id로 세세요.",
                 )
             )
-    group = scope.expression.args.get("group")
-    if group and any(
-        isinstance(e, exp.Column) and e.name == "customer_id" for e in group.expressions
-    ):
+    if any(isinstance(e, exp.Column) and e.name == "customer_id" for e in rows.group):
         issues.append(
             Issue(
                 "CUSTOMER_ID_GROUPING",
@@ -287,46 +161,28 @@ def _customer_id_issues(scope: Scope) -> list[Issue]:
     return issues
 
 
+def _lists_distinct_customer_ids(rows: SelectRows) -> bool:
+    """SELECT COUNT(*) FROM (SELECT DISTINCT customer_id ...)처럼 서브쿼리에서 미리 줄인 경우."""
+    if len(rows.sources) != 1:
+        return False
+    inner = rows.query.of(next(iter(rows.sources.values())))
+    if inner is None or not inner.is_distinct or len(inner.select.expressions) != 1:
+        return False
+    column = inner.select.expressions[0].unalias()
+    return isinstance(column, exp.Column) and column.name == "customer_id"
+
+
 # ---------------------------------------------------------------------------
 # 3. SQLite 정수 나눗셈
 # ---------------------------------------------------------------------------
-def _integer_division_issues(
-    tree: exp.Expression, schema: dict[str, dict[str, str]]
-) -> list[Issue]:
-    column_types: dict[str, str] = {}
-    for cols in schema.values():
-        for name, typ in cols.items():
-            # 같은 이름이 테이블마다 다른 타입이면 판단하지 않는다.
-            column_types[name] = (
-                typ.upper() if column_types.get(name, typ.upper()) == typ.upper() else ""
-            )
-
-    def is_integer(node: exp.Expression | None) -> bool:
-        if node is None:
-            return False
-        if isinstance(node, exp.Paren):
-            return is_integer(node.this)
-        if isinstance(node, exp.Count):
-            return True
-        if isinstance(node, exp.Literal):
-            return node.is_int
-        if isinstance(node, exp.Column):
-            return column_types.get(node.name.lower(), "") in _INTEGER_TYPES
-        if isinstance(node, exp.Cast):
-            return node.to.this.name in {"INT", "BIGINT", "SMALLINT", "TINYINT"}
-        if isinstance(node, exp.Sum | exp.Min | exp.Max | exp.Abs):
-            return is_integer(node.this)
-        if isinstance(node, exp.Add | exp.Sub | exp.Mul | exp.Mod):
-            return is_integer(node.left) and is_integer(node.right)
-        if isinstance(node, exp.Case):
-            branches = [branch.args.get("true") for branch in node.args.get("ifs") or []]
-            branches.append(node.args.get("default"))
-            return all(is_integer(b) for b in branches)
-        return False
-
+def _integer_division_issues(rows: SelectRows, schema: Schema) -> list[Issue]:
     issues = []
-    for div in tree.find_all(exp.Div):
-        if is_integer(div.this) and is_integer(div.expression):
+    for div in rows.scope.find_all(exp.Div):
+        if (
+            _is_integer(div.this, rows, schema)
+            and _is_integer(div.expression, rows, schema)
+            and not _is_bucket(div, rows)
+        ):
             issues.append(
                 Issue(
                     "INTEGER_DIVISION",
@@ -336,6 +192,81 @@ def _integer_division_issues(
                 )
             )
     return issues
+
+
+def _is_integer(node: exp.Expression | None, rows: SelectRows, schema: Schema) -> bool:
+    """SQLite에서 정수로 계산되는 식인가. CTE와 서브쿼리의 컬럼은 안쪽 식까지 따라간다."""
+
+    def check(child: exp.Expression | None) -> bool:
+        return _is_integer(child, rows, schema)
+
+    def check_branches(branches: list[exp.Expression | None]) -> bool:
+        values = [b for b in branches if b is not None and not isinstance(b, exp.Null)]
+        return bool(values) and all(check(b) for b in values)
+
+    if isinstance(node, exp.Column):
+        source = rows.sources.get(node.table)
+        if isinstance(source, exp.Table):
+            column_type = schema.get(source.name.lower(), {}).get(node.name.lower(), "")
+            return column_type.upper() in _INTEGER_TYPES
+        inner = rows.query.of(source)
+        return inner is not None and _is_integer(inner.projection(node.name), inner, schema)
+    if isinstance(node, exp.Subquery):
+        inner = rows.query.of_subquery(node)
+        selected = inner.select.expressions if inner else []
+        return len(selected) == 1 and _is_integer(selected[0].unalias(), inner, schema)
+    if isinstance(node, exp.Literal):
+        return node.is_int
+    if isinstance(node, exp.Cast):
+        return node.to.this.name in {"INT", "BIGINT", "SMALLINT", "TINYINT"}
+    if isinstance(node, exp.Count | exp.RowNumber | exp.Predicate | exp.Connector | exp.Not):
+        return True  # 비교식은 0이나 1이다
+    if isinstance(node, _KEEPS_TYPE):
+        return check(node.this)
+    if isinstance(node, exp.Distinct):
+        return all(check(e) for e in node.expressions)
+    if isinstance(node, exp.Add | exp.Sub | exp.Mul | exp.Mod):
+        return check(node.left) and check(node.right)
+    if isinstance(node, exp.Nullif):
+        return check(node.this)
+    if isinstance(node, exp.Coalesce):
+        return check_branches([node.this, *node.expressions])
+    if isinstance(node, exp.If):
+        return check_branches([node.args.get("true"), node.args.get("false")])
+    if isinstance(node, exp.Case):
+        branches = [branch.args.get("true") for branch in node.args.get("ifs") or []]
+        return check_branches([*branches, node.args.get("default")])
+    return False
+
+
+def _is_bucket(div: exp.Expression, rows: SelectRows) -> bool:
+    """비율이 아니라 구간이나 순서를 구하려고 일부러 몫만 쓰는 나눗셈인가.
+
+    (월 + 2) / 3으로 분기를 구하거나, (행 수 + 1) / 2로 중앙값의 위치를 찾는 계산이다.
+    """
+    if not isinstance(div.expression.unnest(), exp.Literal):
+        return False
+    if div.find_ancestor(exp.Offset, exp.Limit):
+        return True
+    parent = div.parent
+    while parent is not None and not isinstance(parent, exp.Select):
+        if isinstance(parent, exp.Predicate):
+            return True  # WHERE rn = (n + 1) / 2
+        if isinstance(parent, exp.Sum | exp.Avg):
+            return False  # AVG(x / 12)는 잘린 값을 평균 낸다
+        parent = parent.parent
+    return not _is_aggregated(div.this, rows)
+
+
+def _is_aggregated(node: exp.Expression, rows: SelectRows) -> bool:
+    if node.find(exp.AggFunc):
+        return True
+    for column in node.find_all(exp.Column):
+        inner = rows.query.of(rows.sources.get(column.table))
+        origin = inner.projection(column.name) if inner else None
+        if origin is not None and _is_aggregated(origin, inner):
+            return True
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -362,8 +293,14 @@ def _revenue_status_issues(tree: exp.Expression) -> list[Issue]:
 # ---------------------------------------------------------------------------
 # 5. 정렬 없는 LIMIT
 # ---------------------------------------------------------------------------
-def _limit_without_order_issues(tree: exp.Expression) -> list[Issue]:
-    if tree.args.get("limit") and not tree.args.get("order"):
+def _limit_without_order_issues(query: QueryRows) -> list[Issue]:
+    for scope in query.scopes:
+        node = scope.expression
+        if not node.args.get("limit") or node.args.get("order"):
+            continue
+        rows = query.of(scope)
+        if isinstance(node.parent, exp.Exists) or (rows and rows.has_one_row()):
+            continue  # 있는지만 보거나 결과가 한 행이면 정렬이 필요 없다
         return [
             Issue(
                 "LIMIT_WITHOUT_ORDER",
