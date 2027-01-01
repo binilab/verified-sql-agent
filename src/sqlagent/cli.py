@@ -39,6 +39,7 @@ def main(argv: list[str] | None = None) -> None:
 
     cg = sub.add_parser("check-guard", help="틀린 SQL 탐지율과 맞는 SQL 오탐률 측정")
     cg.add_argument("--out", type=Path, help="유형별·문항별 표를 저장할 마크다운 파일")
+    cg.add_argument("--collected", type=Path, help="collect-sql로 수집한 SQL로 평가")
 
     cs = sub.add_parser("collect-sql", help="로컬 모델(Ollama)로 새 질문의 SQL 수집")
     cs.add_argument("--models", nargs="+", default=["qwen2.5:3b", "gemma4:12b"])
@@ -121,6 +122,7 @@ def _cmd_check_gold(args) -> None:
 
 def _cmd_check_guard(args) -> None:
     from sqlagent.db import ReadOnlyDatabase
+    from sqlagent.evaluation.fresh_sql import check_collected, load_collected
     from sqlagent.evaluation.guard_eval import (
         find_label_errors,
         load_guard_questions,
@@ -132,12 +134,21 @@ def _cmd_check_guard(args) -> None:
     from sqlagent.semantic import Catalog
 
     db = ReadOnlyDatabase(args.db_path)
+    guard = SQLGuard(db.column_types(), Catalog.load())
+    if args.collected:
+        counts = check_collected(load_collected(args.collected), guard)
+        outcomes = dict.fromkeys(("정답", "오답", "실행 실패"), ("차단", "경고", "통과"))
+        for group, names in {**outcomes, "규칙이 있는 실수": ("탐지", "누락")}.items():
+            total = sum(counts[group, name] for name in names)
+            print(f"{group} {total}개: " + ", ".join(f"{n} {counts[group, n]}" for n in names))
+        return
+
     questions = load_guard_questions()
     errors = find_label_errors(questions, db)
     if errors:
         raise SystemExit("맞고 틀림 표시가 실행 결과와 다릅니다.\n" + "\n".join(errors))
 
-    checks = run_guard(questions, SQLGuard(db.column_types(), Catalog.load()))
+    checks = run_guard(questions, guard)
     summary = summarize_guard(checks)
     for label, n in (
         ("틀린 SQL 탐지", summary["wrong"]),

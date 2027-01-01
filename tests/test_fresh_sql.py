@@ -2,12 +2,15 @@ import json
 
 import pytest
 
+from sqlagent.config import PROJECT_ROOT
 from sqlagent.db import ReadOnlyDatabase
 from sqlagent.evaluation.dataset import EvalCase, load_cases
 from sqlagent.evaluation.fresh_sql import (
     FRESH_QUESTIONS_PATH,
     build_prompts,
+    check_collected,
     collect,
+    load_collected,
     parse_sql,
 )
 
@@ -85,3 +88,39 @@ def test_fresh_questions_run_on_the_schema(db):
     assert len(cases) == 40
     for case in cases:
         db.execute(case.gold_sql)
+
+
+def test_mistakes_count_only_when_their_own_rule_finds_them(guard):
+    fanout = (
+        "SELECT SUM(oi.price) FROM order_items oi JOIN order_payments p ON p.order_id = oi.order_id"
+    )
+    rows = [
+        {"result": "정답", "sql": COUNT},
+        {"result": "오답", "sql": fanout, "mistakes": ["중복 집계", "기간·날짜"]},
+        # 상태 조건이 없다는 경고는 떴지만 정수 나눗셈을 잡은 것은 아니다.
+        {
+            "result": "오답",
+            "sql": "SELECT SUM(price) FROM order_items",
+            "mistakes": ["정수 나눗셈"],
+        },
+        {"result": "오답", "sql": COUNT, "mistakes": ["기간·날짜"]},
+    ]
+    assert check_collected(rows, guard) == {
+        ("정답", "통과"): 1,
+        ("오답", "차단"): 1,
+        ("오답", "경고"): 1,
+        ("오답", "통과"): 1,
+        ("규칙이 있는 실수", "탐지"): 1,
+        ("규칙이 있는 실수", "누락"): 1,
+    }
+
+
+def test_verdicts_on_sql_written_by_models(guard):
+    """로컬 모델이 쓴 SQL에서 맞는 답은 막지 않고, 규칙이 있는 실수는 하나만 놓친다."""
+    rows = load_collected(PROJECT_ROOT / "eval" / "fresh_sql.jsonl")
+    assert all(bool(row.get("mistakes")) == (row["result"] == "오답") for row in rows)
+
+    counts = check_collected(rows, guard)
+    assert counts.total() == 160 + 20
+    assert counts["정답", "차단"] == 0
+    assert counts["규칙이 있는 실수", "누락"] == 1  # COUNT(*) FILTER로 나눈 F27

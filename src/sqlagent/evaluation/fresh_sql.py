@@ -1,6 +1,9 @@
-"""로컬 모델(Ollama)에게 새 질문의 SQL을 쓰게 하고, 실제 DB에서 실행해 정답과 비교한다.
+"""로컬 모델(Ollama)이 새 질문에 쓴 SQL로 검증기를 평가한다.
 
-검증기를 수정할 때 참고한 문항으로는 처음 보는 SQL에서 어떤지 알 수 없어 따로 수집한다.
+검증기를 수정할 때 참고한 문항으로는 처음 보는 SQL에서 어떤지 알 수 없다.
+  1. collect: 모델에게 SQL을 쓰게 하고, 실제 DB에서 실행해 정답과 비교한다.
+  2. 오답 SQL의 원인을 mistakes에 적는다. 검증 결과를 보기 전에 한다.
+  3. check_collected: 검증기에 넣어 몇 개가 걸리는지 센다.
 """
 
 from __future__ import annotations
@@ -9,6 +12,7 @@ import json
 import time
 import urllib.error
 import urllib.request
+from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
 
@@ -16,6 +20,8 @@ from sqlagent.config import PROJECT_ROOT
 from sqlagent.db import QueryError, ReadOnlyDatabase
 from sqlagent.evaluation.compare import compare_results
 from sqlagent.evaluation.dataset import EvalCase
+from sqlagent.evaluation.guard_eval import RULES_BY_MISTAKE
+from sqlagent.guard import SQLGuard
 from sqlagent.semantic import Catalog
 
 FRESH_QUESTIONS_PATH = PROJECT_ROOT / "eval" / "fresh_questions.yaml"
@@ -147,3 +153,19 @@ def collect(
             file.flush()
             print(f"{n}/{len(todo)} {model} ({prompt}) {case.id} {seconds}초", flush=True)
     return rows
+
+
+def check_collected(rows: list[dict], guard: SQLGuard) -> Counter[tuple[str, str]]:
+    """수집한 SQL을 검증기에 넣어 (실행 결과, 차단·경고·통과)별로 센다.
+
+    검증기에 규칙이 있는 실수는 해당 규칙으로 잡았는지도 센다.
+    """
+    counts: Counter[tuple[str, str]] = Counter()
+    for row in rows:
+        report = guard.check(row["sql"])
+        outcome = "차단" if report.errors else "경고" if report.warnings else "통과"
+        counts[row["result"], outcome] += 1
+        rules = {rule for m in row.get("mistakes", []) for rule in RULES_BY_MISTAKE.get(m, ())}
+        if rules:
+            counts["규칙이 있는 실수", "탐지" if rules & report.codes() else "누락"] += 1
+    return counts
