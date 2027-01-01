@@ -28,7 +28,7 @@ REVENUE_COLUMNS = frozenset({"price"})
 _INTEGER_TYPES = frozenset({"INTEGER", "INT", "BIGINT", "SMALLINT", "TINYINT"})
 # 안쪽 값이 정수면 결과도 정수인 식
 _KEEPS_TYPE = (
-    exp.Paren, exp.Window, exp.Sum, exp.Min, exp.Max, exp.Abs, exp.Neg,
+    exp.Paren, exp.Window, exp.Filter, exp.Sum, exp.Min, exp.Max, exp.Abs, exp.Neg,
 )  # fmt: skip
 Schema = dict[str, dict[str, str]]
 

@@ -190,6 +190,11 @@ def test_fanout_rule_protects_against_a_real_wrong_answer(guard, mini_db_path):
             "INTEGER_DIVISION",
             True,
         ),
+        (
+            "SELECT COUNT(*) FILTER (WHERE order_status = 'canceled') / COUNT(*) FROM orders",
+            "INTEGER_DIVISION",
+            True,
+        ),
         # 상수로 나눠도 집계한 값이면 평균을 내려는 것이다.
         (
             "WITH t AS (SELECT COUNT(*) AS n FROM orders) SELECT n / 30 FROM t",

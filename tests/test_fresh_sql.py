@@ -116,11 +116,11 @@ def test_mistakes_count_only_when_their_own_rule_finds_them(guard):
 
 
 def test_verdicts_on_sql_written_by_models(guard):
-    """로컬 모델이 쓴 SQL에서 맞는 답은 막지 않고, 규칙이 있는 실수는 하나만 놓친다."""
+    """로컬 모델이 쓴 SQL에서 맞는 답은 막지 않고, 규칙이 있는 실수는 모두 잡는다."""
     rows = load_collected(PROJECT_ROOT / "eval" / "fresh_sql.jsonl")
     assert all(bool(row.get("mistakes")) == (row["result"] == "오답") for row in rows)
 
     counts = check_collected(rows, guard)
     assert counts.total() == 160 + 20
     assert counts["정답", "차단"] == 0
-    assert counts["규칙이 있는 실수", "누락"] == 1  # COUNT(*) FILTER로 나눈 F27
+    assert counts["규칙이 있는 실수", "누락"] == 0
